@@ -1501,8 +1501,8 @@ static void tidesynth_voice_endquick(tidesynth* f, struct tidesynth_voice* v)
 
 static void tidesynth_voice_calcpitchratio(struct tidesynth_voice* v, float pitchShift, float outSampleRate)
 {
-	double note = v->playingKey + v->region->transpose + v->region->tune / 100.0;
-	double adjustedPitch = v->region->pitch_keycenter + (note - v->region->pitch_keycenter) * (v->region->pitch_keytrack / 100.0);
+	// (TideSynth: the scale tuning is the key's alone; the coarse and fine tuning are added as they are, as on the Sound Blaster)
+	double adjustedPitch = v->region->pitch_keycenter + (v->playingKey - v->region->pitch_keycenter) * (v->region->pitch_keytrack / 100.0) + v->region->transpose + v->region->tune / 100.0;
 	if (pitchShift) adjustedPitch += pitchShift;
 	v->pitchInputTimecents = adjustedPitch * 100.0;
 	v->pitchOutputFactor = v->region->sample_rate / (tidesynth_timecents2Secsd(v->region->pitch_keycenter * 100.0) * outSampleRate);

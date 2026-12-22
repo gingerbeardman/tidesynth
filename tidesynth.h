@@ -436,7 +436,7 @@ static void tidesynth_hydra_read_shdr(struct tidesynth_hydra_shdr* i, struct tid
 struct tidesynth_riffchunk { tidesynth_fourcc id; tidesynth_u32 size; };
 struct tidesynth_envelope { float delay, attack, hold, decay, sustain, release, keynumToHold, keynumToDecay; };
 struct tidesynth_voice_envelope { unsigned char segment, segmentIsExponential : 1, isAmpEnv : 1; short midiVelocity; float level, slope; int samplesUntilNextSegment; struct tidesynth_envelope parameters; };
-struct tidesynth_voice_lowpass { double QInv, a0, a1, b1, b2, z1, z2; TIDESYNTH_BOOL active; };
+struct tidesynth_voice_lowpass { double QInv, a0, a1, b1, b2, z1, z2; TIDESYNTH_BOOL active; float fres; char fresSet; };   // (fres, fresSet: the cutoff the dynamic filter was last set for, tidesynth_voice_render)
 struct tidesynth_voice_lfo { int samplesUntil; float level, delta; };
 
 struct tidesynth_region
@@ -475,6 +475,8 @@ struct tidesynth_voice
 	struct tidesynth_voice_envelope ampenv, modenv;
 	struct tidesynth_voice_lowpass lowpass;
 	struct tidesynth_voice_lfo modlfo, viblfo;
+	// (TideSynth: the voice's own last pitch ratio and gain, and what they were worked out from: tidesynth_voice_render)
+	double keptPitchFor, keptPitch; float keptGainFor, keptGain; char keptSet;
 };
 
 struct tidesynth_channel
@@ -495,6 +497,93 @@ static float tidesynth_timecents2Secsf(float timecents) { return TIDESYNTH_POWF(
 static float tidesynth_cents2Hertz(float cents) { return 8.176f * TIDESYNTH_POWF(2.0f, cents / 1200.0f); }
 static float tidesynth_decibelsToGain(float db) { return (db > -100.f ? TIDESYNTH_POWF(10.0f, db * 0.05f) : 0); }
 static float tidesynth_gainToDecibels(float gain) { return (gain <= .00001f ? -100.f : (float)(20.0 * TIDESYNTH_LOG10(gain))); }
+#ifndef TIDESYNTH_NO_POW_CACHE
+// TideSynth (2026-12-03): the powers every voice asks for again each block with the same argument (an exponential
+// envelope's slope over the block's samples, a note's pitch ratio, its gain) kept from the last time: pow and powf
+// are a thousand or two of the Wii's cycles each, some 20 000 calls a second of music. The same function of the same
+// argument: the same bits. (The audio thread alone renders.)
+static float tidesynth_powf_block(float slope, int numSamples)
+{
+	static struct { unsigned key; int n; float val; } c[64];
+	union { float f; unsigned u; } k; unsigned i;
+	k.f = slope; i = (k.u * 2654435761u) >> 26;
+	if (c[i].n != numSamples || c[i].key != k.u) { c[i].val = TIDESYNTH_POWF(slope, (float)numSamples); c[i].key = k.u; c[i].n = numSamples; }
+	return c[i].val;
+}
+static double tidesynth_timecents2Secsd_kept(double timecents)
+{
+	static struct { unsigned hi, lo; int set; double val; } c[64];
+	union { double d; unsigned u[2]; } k; unsigned i;
+	k.d = timecents; i = ((k.u[0] ^ k.u[1] * 40503u) * 2654435761u) >> 26;
+	if (!c[i].set || c[i].hi != k.u[0] || c[i].lo != k.u[1]) { c[i].val = tidesynth_timecents2Secsd(timecents); c[i].hi = k.u[0]; c[i].lo = k.u[1]; c[i].set = 1; }
+	return c[i].val;
+}
+static float tidesynth_decibelsToGain_kept(float db)
+{
+	static struct { unsigned key; int set; float val; } c[64];
+	union { float f; unsigned u; } k; unsigned i;
+	k.f = db; i = (k.u * 2654435761u) >> 26;
+	if (!c[i].set || c[i].key != k.u) { c[i].val = tidesynth_decibelsToGain(db); c[i].key = k.u; c[i].set = 1; }
+	return c[i].val;
+}
+#else
+#define tidesynth_powf_block(slope, n) TIDESYNTH_POWF((slope), (float)(n))
+#define tidesynth_timecents2Secsd_kept tidesynth_timecents2Secsd
+#define tidesynth_decibelsToGain_kept tidesynth_decibelsToGain
+#endif
+
+#ifndef TIDESYNTH_NO_FAST_MATH
+// TideSynth (2026-12-03, the second round): what is still worked out for every 64-sample block of a voice, without
+// the C library. An envelope's exponential step over a block that is not a whole one (every MIDI event ends one, so the
+// kept power above missed twice a call), a swept filter's coefficients (a powf for the cutoff and a tan), a vibrato's
+// pitch ratio (a double pow) and a tremolo's gain (a powf): 12 to 13 thousand calls a second of music, a thousand or
+// two of the Wii's cycles each, a few dozen each here.
+//  - tidesynth_exp2: 2^x in doubles from a table of 2^(j/256) and four terms of the series for what is left (|r| under
+//    0.0014: the series' error under 2e-13 of the result, where powf's own is 6e-8).
+//  - tidesynth_tan_fast: tan x for 0 <= x < pi/2 as sin over cos by their series to x^13 on [0, pi/4], and for the rest
+//    cos over sin of pi/2 - x: under 1e-13 of the result.
+//  - tidesynth_powi_block: slope^n by squaring, in doubles (within a half unit of a float's last place).
+// The notes' own set-ups (a note's start, an envelope's next segment) keep the library's functions: a few hundred a
+// second. tidesynth_fast_math 0 (a test's): the library for all of it, as before.
+static int tidesynth_fast_math = 1;
+static double tidesynth_exp2_frac[256], tidesynth_exp2_int[128];   // 2^(j/256); 2^(e - 64)
+static int tidesynth_exp2_ready;
+static void tidesynth_exp2_init(void)
+{
+	int i;
+	for (i = 0; i < 256; i++) tidesynth_exp2_frac[i] = TIDESYNTH_POW(2.0, i / 256.0);
+	tidesynth_exp2_int[64] = 1.0;
+	for (i = 65; i < 128; i++) tidesynth_exp2_int[i] = tidesynth_exp2_int[i - 1] * 2.0;
+	for (i = 63; i >= 0; i--) tidesynth_exp2_int[i] = tidesynth_exp2_int[i + 1] * 0.5;
+	tidesynth_exp2_ready = 1;
+}
+static double tidesynth_exp2(double x)
+{
+	double t, r;
+	int n, e;
+	if (!tidesynth_exp2_ready) tidesynth_exp2_init();
+	if (!(x > -60.0 && x < 60.0)) return TIDESYNTH_POW(2.0, x);
+	t = x * 256.0;
+	n = (int)(t + (t >= 0 ? 0.5 : -0.5));
+	r = (t - n) * (0.69314718055994530942 / 256.0);
+	e = (n + 16384) >> 8;                       // (floor of n / 256, + 64)
+	return tidesynth_exp2_frac[n & 255] * tidesynth_exp2_int[e] * (1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0)))));
+}
+static double tidesynth_tan_fast(double x)
+{
+	int flip = x > 0.78539816339744830962;
+	double y = flip ? 1.57079632679489661923 - x : x, y2 = y * y;
+	double sn = y * (1.0 + y2 * (-1.0 / 6 + y2 * (1.0 / 120 + y2 * (-1.0 / 5040 + y2 * (1.0 / 362880 + y2 * (-1.0 / 39916800 + y2 * (1.0 / 6227020800.0)))))));
+	double cs = 1.0 + y2 * (-0.5 + y2 * (1.0 / 24 + y2 * (-1.0 / 720 + y2 * (1.0 / 40320 + y2 * (-1.0 / 3628800 + y2 * (1.0 / 479001600 + y2 * (-1.0 / 87178291200.0)))))));
+	return flip ? cs / sn : sn / cs;
+}
+static float tidesynth_powi_block(float slope, int n)
+{
+	double b = slope, r = 1.0;
+	for (;;) { if (n & 1) r *= b; n >>= 1; if (!n) break; b *= b; }
+	return (float)r;
+}
+#endif
 
 static TIDESYNTH_BOOL tidesynth_riffchunk_read(struct tidesynth_riffchunk* parent, struct tidesynth_riffchunk* chunk, struct tidesynth_stream* stream)
 {
@@ -1152,7 +1241,11 @@ static void tidesynth_voice_envelope_process(struct tidesynth_voice_envelope* e,
 {
 	if (e->slope)
 	{
-		if (e->segmentIsExponential) e->level *= TIDESYNTH_POWF(e->slope, (float)numSamples);
+#ifndef TIDESYNTH_NO_FAST_MATH
+		if (e->segmentIsExponential && tidesynth_fast_math && numSamples > 0) e->level *= tidesynth_powi_block(e->slope, numSamples);
+		else
+#endif
+		if (e->segmentIsExponential) e->level *= tidesynth_powf_block(e->slope, numSamples);
 		else e->level += (e->slope * numSamples);
 	}
 	if ((e->samplesUntilNextSegment -= numSamples) <= 0)
@@ -1235,6 +1328,9 @@ static void tidesynth_voice_calcpitchratio(struct tidesynth_voice* v, float pitc
 	v->pitchOutputFactor = v->region->sample_rate / (tidesynth_timecents2Secsd(v->region->pitch_keycenter * 100.0) * outSampleRate);
 }
 
+#ifndef TIDESYNTH_NO_FIXED_RESAMPLE
+static int tidesynth_fixed_resample = 1;
+#endif
 static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, float* outputBuffer, int numSamples)
 {
 	struct tidesynth_region* region = v->region;
@@ -1266,10 +1362,42 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 	else tmpInitialFilterFc = 0, tmpModLfoToFilterFc = 0, tmpModEnvToFilterFc = 0;
 
 	if (dynamicPitchRatio) pitchRatio = 0, tmpModLfoToPitch = (float)region->modLfoToPitch, tmpVibLfoToPitch = (float)region->vibLfoToPitch, tmpModEnvToPitch = (float)region->modEnvToPitch;
-	else pitchRatio = tidesynth_timecents2Secsd(v->pitchInputTimecents) * v->pitchOutputFactor, tmpModLfoToPitch = 0, tmpVibLfoToPitch = 0, tmpModEnvToPitch = 0;
+	else
+	{
+#ifndef TIDESYNTH_NO_FAST_MATH
+		// (TideSynth, the second round: kept in the voice itself. The table above, 64 places for every voice's, lost a
+		// voice's value to another's with the same place and worked both out again at every call. The same pow of
+		// the same argument: the same bits.)
+		if (tidesynth_fast_math)
+		{
+			if (!(v->keptSet & 1) || v->keptPitchFor != v->pitchInputTimecents) { v->keptPitch = tidesynth_timecents2Secsd(v->pitchInputTimecents); v->keptPitchFor = v->pitchInputTimecents; v->keptSet |= 1; }
+			pitchRatio = v->keptPitch * v->pitchOutputFactor;
+		}
+		else
+#endif
+		pitchRatio = tidesynth_timecents2Secsd_kept(v->pitchInputTimecents) * v->pitchOutputFactor;
+		tmpModLfoToPitch = 0, tmpVibLfoToPitch = 0, tmpModEnvToPitch = 0;
+	}
 
 	if (dynamicGain) tmpModLfoToVolume = (float)region->modLfoToVolume * 0.1f;
-	else noteGain = tidesynth_decibelsToGain(v->noteGainDB), tmpModLfoToVolume = 0;
+	else
+	{
+#ifndef TIDESYNTH_NO_FAST_MATH
+		if (tidesynth_fast_math)
+		{
+			if (!(v->keptSet & 2) || v->keptGainFor != v->noteGainDB) { v->keptGain = tidesynth_decibelsToGain(v->noteGainDB); v->keptGainFor = v->noteGainDB; v->keptSet |= 2; }
+			noteGain = v->keptGain;
+		}
+		else
+#endif
+		noteGain = tidesynth_decibelsToGain_kept(v->noteGainDB);
+		tmpModLfoToVolume = 0;
+	}
+
+#ifndef TIDESYNTH_NO_FIXED_RESAMPLE
+	// (the fixed-point resampler's position and step, kept from block to block of this call)
+	int fixOn = 0; unsigned int fixPos = 0, fixFrac = 0, fixStepI = 0, fixStepF = 0; double fixStepFor = -1.0;
+#endif
 
 	while (numSamples)
 	{
@@ -1280,16 +1408,61 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 		if (dynamicLowpass)
 		{
 			float fres = tmpInitialFilterFc + v->modlfo.level * tmpModLfoToFilterFc + v->modenv.level * tmpModEnvToFilterFc;
+#ifndef TIDESYNTH_NO_POW_CACHE
+			// (TideSynth: the same cutoff as the block before, a held or sustained envelope's: the filter is already
+			// set for it, to the bit; a powf, a tan and a division a block otherwise)
+			if (!(tmpLowpass.fresSet && tmpLowpass.fres == fres))
+#endif
+			{
+#ifndef TIDESYNTH_NO_FAST_MATH
+			if (tidesynth_fast_math)
+			{
+				// (tidesynth_cents2Hertz and tidesynth_voice_lowpass_setup, with tidesynth_exp2 and tidesynth_tan_fast for their powf and tan)
+				float lowpassFc = (fres <= 13500 ? (float)((double)8.176f * tidesynth_exp2((double)fres * (1.0 / 1200.0))) / tmpSampleRate : 1.0f);
+				tmpLowpass.active = (lowpassFc < 0.499f);
+				if (tmpLowpass.active)
+				{
+					double K = tidesynth_tan_fast(TIDESYNTH_PI * lowpassFc), KK = K * K;
+					double norm = 1 / (1 + K * tmpLowpass.QInv + KK);
+					tmpLowpass.a0 = KK * norm;
+					tmpLowpass.a1 = 2 * tmpLowpass.a0;
+					tmpLowpass.b1 = 2 * (KK - 1) * norm;
+					tmpLowpass.b2 = (1 - K * tmpLowpass.QInv + KK) * norm;
+				}
+			}
+			else
+#endif
+			{
 			float lowpassFc = (fres <= 13500 ? tidesynth_cents2Hertz(fres) / tmpSampleRate : 1.0f);
 			tmpLowpass.active = (lowpassFc < 0.499f);
 			if (tmpLowpass.active) tidesynth_voice_lowpass_setup(&tmpLowpass, lowpassFc);
+			}
+			tmpLowpass.fres = fres; tmpLowpass.fresSet = 1;
+			}
 		}
 
+#ifndef TIDESYNTH_NO_FAST_MATH
+		if (tidesynth_fast_math)
+		{
+			if (dynamicPitchRatio)
+				pitchRatio = tidesynth_exp2((v->pitchInputTimecents + (v->modlfo.level * tmpModLfoToPitch + v->viblfo.level * tmpVibLfoToPitch + v->modenv.level * tmpModEnvToPitch)) * (1.0 / 1200.0)) * v->pitchOutputFactor;
+			if (dynamicGain)
+			{
+				float db = v->noteGainDB + (v->modlfo.level * tmpModLfoToVolume);
+				noteGain = (db > -100.f ? (float)tidesynth_exp2((double)(db * 0.05f) * 3.32192809488736234787) : 0);   // (10^x = 2^(x log2 10))
+			}
+		}
+		else
+		{
+#endif
 		if (dynamicPitchRatio)
 			pitchRatio = tidesynth_timecents2Secsd(v->pitchInputTimecents + (v->modlfo.level * tmpModLfoToPitch + v->viblfo.level * tmpVibLfoToPitch + v->modenv.level * tmpModEnvToPitch)) * v->pitchOutputFactor;
 
 		if (dynamicGain)
 			noteGain = tidesynth_decibelsToGain(v->noteGainDB + (v->modlfo.level * tmpModLfoToVolume));
+#ifndef TIDESYNTH_NO_FAST_MATH
+		}
+#endif
 
 		gainMono = noteGain * v->ampenv.level * (1.0f / 32767.0f); // the samples are int16
 
@@ -1305,6 +1478,75 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 		{
 			case TIDESYNTH_STEREO_INTERLEAVED:
 				gainLeft = gainMono * v->panFactorLeft, gainRight = gainMono * v->panFactorRight;
+#ifndef TIDESYNTH_NO_FIXED_RESAMPLE
+				if (tidesynth_fixed_resample)
+				// TideSynth (2026-12-03): the block's samples read and interpolated in integers, then turned to
+				// floats and mixed in a second loop. The loop below it (TinySoundFont's own) converts a double to
+				// an integer, that back to a float and two 16-bit samples to floats for every sample of every
+				// voice: on the Wii's CPU each is a trip through memory, and the music was 2 to 3 ms of every
+				// 16.7 ms frame. The position is 32.32 fixed point for the call (the double again after each block,
+				// for the tests below and the next call), the interpolation exact to 2^-13 of a 16-bit step (finer
+				// than the float's own rounding): the output is the same to within a unit of the last place.
+				// (tidesynth_fixed_resample 0, a test's: TinySoundFont's own loop, to time one against the other)
+				if (pitchRatio >= 0.0 && pitchRatio < 32768.0 && tmpSourceSamplePosition >= 0.0 && tmpSourceSamplePosition < 1073741824.0)
+				{
+					int q13[TIDESYNTH_RENDER_EFFECTSAMPLEBLOCK], m = 0;
+					unsigned int ipos, frac;
+					if (fixOn) ipos = fixPos, frac = fixFrac;         // (the block before's: no trip through the double)
+					else
+					{
+						ipos = (unsigned int)(int)tmpSourceSamplePosition;
+						frac = (unsigned int)(long long)((tmpSourceSamplePosition - (double)(int)ipos) * 4294967296.0);
+					}
+					if (pitchRatio != fixStepFor)                     // (the same step as the block before's, unless the pitch is modulated)
+					{
+						unsigned long long step = (unsigned long long)(pitchRatio * 4294967296.0 + 0.5);
+						fixStepI = (unsigned int)(step >> 32); fixStepF = (unsigned int)step; fixStepFor = pitchRatio;
+					}
+					const unsigned int stepI = fixStepI, stepF = fixStepF;
+					unsigned int endI = region->end, loopLen = tmpLoopEnd - tmpLoopStart + 1;
+					if (isLooping)
+					{
+						for (; m < blockSamples && ipos < endI; m++)
+						{
+							int s0 = input[ipos], s1 = input[ipos >= tmpLoopEnd ? tmpLoopStart : ipos + 1];
+							q13[m] = s0 * 8192 + (int)(((long long)((s1 - s0) * 16384) * (int)(frac >> 1)) >> 32);
+							frac += stepF; ipos += stepI + (frac < stepF);
+							if (ipos > tmpLoopEnd) ipos -= loopLen;
+						}
+					}
+					else
+					{
+						for (; m < blockSamples && ipos < endI; m++)
+						{
+							int s0 = input[ipos], s1 = input[ipos + 1];
+							q13[m] = s0 * 8192 + (int)(((long long)((s1 - s0) * 16384) * (int)(frac >> 1)) >> 32);
+							frac += stepF; ipos += stepI + (frac < stepF);
+						}
+					}
+					tmpSourceSamplePosition = (double)(int)ipos + (double)frac * (1.0 / 4294967296.0);
+					fixOn = 1; fixPos = ipos; fixFrac = frac;
+					if (tmpLowpass.active)
+					{
+						for (int i = 0; i < m; i++)
+						{
+							float val = tidesynth_voice_lowpass_process(&tmpLowpass, (double)q13[i] * (1.0 / 8192.0));   // (the filter's state as ever)
+							outL[0] += val * gainLeft; outL[1] += val * gainRight; outL += 2;
+						}
+					}
+					else
+					{
+						gainLeft *= (1.0f / 8192.0f); gainRight *= (1.0f / 8192.0f);
+						for (int i = 0; i < m; i++)
+						{
+							float val = (float)q13[i];
+							outL[0] += val * gainLeft; outL[1] += val * gainRight; outL += 2;
+						}
+					}
+					break;
+				}
+				fixOn = 0;      // (this block by TinySoundFont's own loop: the double is the position again)
+#endif
 				while (blockSamples-- && tmpSourceSamplePosition < tmpSampleEndDbl)
 				{
 					unsigned int pos = (unsigned int)tmpSourceSamplePosition, nextPos = (pos >= tmpLoopEnd && isLooping ? tmpLoopStart : pos + 1);
@@ -1545,6 +1787,9 @@ TIDESYNTHDEF const char* tidesynth_bank_get_presetname(const tidesynth* f, int b
 
 TIDESYNTHDEF void tidesynth_set_output(tidesynth* f, enum TideSynthOutputMode outputmode, int samplerate, float global_gain_db)
 {
+#ifndef TIDESYNTH_NO_FAST_MATH
+	if (!tidesynth_exp2_ready) tidesynth_exp2_init();   // (TideSynth: tidesynth_exp2's tables, before the first block is rendered)
+#endif
 	f->outputmode = outputmode;
 	f->outSampleRate = (float)(samplerate >= 1 ? samplerate : 44100.0f);
 	f->globalGainDB = global_gain_db;
@@ -1665,6 +1910,8 @@ TIDESYNTHDEF int tidesynth_note_on(tidesynth* f, int preset_index, int key, floa
 		lowpassFilterQDB = region->initialFilterQ / 10.0f;
 		voice->lowpass.QInv = 1.0 / TIDESYNTH_POW(10.0, (lowpassFilterQDB / 20.0));
 		voice->lowpass.z1 = voice->lowpass.z2 = 0;
+		voice->lowpass.fresSet = 0;
+		voice->keptSet = 0;
 		voice->lowpass.active = (lowpassFc < 0.499f);
 		if (voice->lowpass.active) tidesynth_voice_lowpass_setup(&voice->lowpass, lowpassFc);
 

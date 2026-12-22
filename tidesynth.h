@@ -17,7 +17,7 @@
    [OPTIONAL] #define TIDESYNTH_NO_STDIO to remove stdio dependency
    [OPTIONAL] #define TIDESYNTH_MALLOC, TIDESYNTH_REALLOC, and TIDESYNTH_FREE to avoid stdlib.h
    [OPTIONAL] #define TIDESYNTH_MEMCPY, TIDESYNTH_MEMSET to avoid string.h
-   [OPTIONAL] #define TIDESYNTH_POW, TIDESYNTH_POWF, TIDESYNTH_EXPF, TIDESYNTH_LOG, TIDESYNTH_TAN, TIDESYNTH_LOG10, TIDESYNTH_SQRT to avoid math.h
+   [OPTIONAL] #define TIDESYNTH_POW, TIDESYNTH_POWF, TIDESYNTH_EXPF, TIDESYNTH_LOG, TIDESYNTH_TAN, TIDESYNTH_LOG10, TIDESYNTH_SQRTF to avoid math.h
 
    NOT YET IMPLEMENTED
      - Support for ChorusEffectsSend and ReverbEffectsSend generators
@@ -292,7 +292,7 @@ TIDESYNTHDEF float tidesynth_channel_get_tuning(tidesynth* f, int channel);
 #  define TIDESYNTH_MEMSET  memset
 #endif
 
-#if !defined(TIDESYNTH_POW) || !defined(TIDESYNTH_POWF) || !defined(TIDESYNTH_EXPF) || !defined(TIDESYNTH_LOG) || !defined(TIDESYNTH_TAN) || !defined(TIDESYNTH_LOG10) || !defined(TIDESYNTH_SQRT)
+#if !defined(TIDESYNTH_POW) || !defined(TIDESYNTH_POWF) || !defined(TIDESYNTH_EXPF) || !defined(TIDESYNTH_LOG) || !defined(TIDESYNTH_TAN) || !defined(TIDESYNTH_LOG10) || !defined(TIDESYNTH_SQRTF)
 #  include <math.h>
 #  if !defined(__cplusplus) && !defined(NAN) && !defined(powf) && !defined(expf) && !defined(sqrtf)
 #    define powf (float)pow // deal with old math.h
@@ -742,7 +742,7 @@ static void tidesynth_region_operator(struct tidesynth_region* region, tidesynth
 			case GEN_FLOAT:      ((       float*)region)[offset]  = amount->shortAmount;     return;
 			case GEN_INT:        ((         int*)region)[offset]  = amount->shortAmount;     return;
 			case GEN_UINT_ADD:   ((unsigned int*)region)[offset] += amount->shortAmount;     return;
-			case GEN_UINT_ADD15: ((unsigned int*)region)[offset] += amount->shortAmount<<15; return;
+			case GEN_UINT_ADD15: ((unsigned int*)region)[offset] += amount->shortAmount * 32768; return;
 			case GEN_KEYRANGE:   region->lokey = TIDESYNTH_RLO(*amount); region->hikey = TIDESYNTH_RHI(*amount); return;
 			case GEN_VELRANGE:   region->lovel = TIDESYNTH_RLO(*amount); region->hivel = TIDESYNTH_RHI(*amount); return;
 			case GEN_LOOPMODE:   region->loop_mode       = ((amount->wordAmount&3) == 3 ? TIDESYNTH_LOOPMODE_SUSTAIN : ((amount->wordAmount&3) == 1 ? TIDESYNTH_LOOPMODE_CONTINUOUS : TIDESYNTH_LOOPMODE_NONE)); return;
@@ -2004,7 +2004,9 @@ TIDESYNTHDEF int tidesynth_note_on(tidesynth* f, int preset_index, int key, floa
 		if (region->group)
 		{
 			for (; v != vEnd; v++)
-				if (v->playingPreset == preset_index && v->region->group == region->group) tidesynth_voice_endquick(f, v);
+				// (TideSynth: an exclusive class chokes within its own channel, and never the voices of the note it starts:
+				// two channels with one drum kit do not cut each other's hi-hats)
+				if (v->playingPreset == preset_index && v->region->group == region->group && v->playIndex != voicePlayIndex && (!f->channels || v->playingChannel == f->channels->activeChannel)) tidesynth_voice_endquick(f, v);
 				else if (v->playingPreset == -1 && !voice) voice = v;
 		}
 		else for (; v != vEnd; v++) if (v->playingPreset == -1) { voice = v; break; }
@@ -2028,6 +2030,10 @@ TIDESYNTHDEF int tidesynth_note_on(tidesynth* f, int preset_index, int key, floa
 						}
 					}
 				}
+				// (TideSynth: none dying away: the oldest note's voice makes room, where the new note was dropped)
+				if (!voice)
+					for (v = f->voices; v != vEnd; v++)
+						if (v->playIndex != voicePlayIndex && (!voice || v->playIndex < voice->playIndex)) voice = v;
 				if (!voice)
 					continue;
 				tidesynth_voice_kill(voice);
@@ -2449,17 +2455,15 @@ TIDESYNTHDEF int tidesynth_channel_midi_control(tidesynth* f, int channel, int c
 		case 120 /*ALL_SOUND_OFF*/   : tidesynth_channel_sounds_off_all(f, channel); return 1;
 		case 123 /*ALL_NOTES_OFF*/   : tidesynth_channel_note_off_all(f, channel);   return 1;
 		case 121 /*ALL_CTRL_OFF*/    :
-			c->midiVolume = c->midiExpression = 16383;
-			c->midiPan = 8192;
-			c->bank = 0;
+			// (TideSynth: as MIDI's RP-015 has it: the expression, the mod wheel, the pedal, the pitch wheel and the RPN
+			// chosen; the volume, the pan, the bank, the bend's range and the tuning stay)
+			c->midiExpression = 16383;
+			c->modWheel = 0;
 			c->midiRPN = 0xFFFF;
 			c->midiData = 0;
-			c->modWheel = 0;
-			tidesynth_channel_set_volume(f, channel, 1.0f);
-			tidesynth_channel_set_pan(f, channel, 0.5f);
-			tidesynth_channel_set_pitchrange(f, channel, 2.0f);
-			tidesynth_channel_set_tuning(f, channel, 0);
-			return 1;
+			tidesynth_channel_set_sustain(f, channel, 0);
+			tidesynth_channel_set_pitchwheel(f, channel, 8192);
+			goto TCMC_SET_VOLUME;
 	}
 	return 1;
 TCMC_SET_VOLUME:
@@ -2493,7 +2497,7 @@ TIDESYNTHDEF int tidesynth_channel_get_preset_number(tidesynth* f, int channel)
 
 TIDESYNTHDEF float tidesynth_channel_get_pan(tidesynth* f, int channel)
 {
-	return (f->channels && channel < f->channels->channelNum ? f->channels->channels[channel].panOffset - 0.5f : 0.5f);
+	return (f->channels && channel < f->channels->channelNum ? f->channels->channels[channel].panOffset + 0.5f : 0.5f);
 }
 
 TIDESYNTHDEF float tidesynth_channel_get_volume(tidesynth* f, int channel)

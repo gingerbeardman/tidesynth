@@ -1497,6 +1497,33 @@ static void tidesynth_voice_calcpitchratio(struct tidesynth_voice* v, float pitc
 
 #ifndef TIDESYNTH_NO_FIXED_RESAMPLE
 static int tidesynth_fixed_resample = 1;
+// TideSynth (2026-12-21): four samples for each one out, not two. Between two samples a straight line dulls the top of a
+// sound (1.8 dB at a quarter of the sample's rate) and leaves an image of it above, 20 dB down; four by these weights
+// lose 0.3 dB there and leave the image 35 dB down. (A least-squares fit of a pure delay to a quarter of the rate, its
+// weights fifth-order polynomials of the place between the samples: better than a cubic at the same cost.) Weights of
+// 14 bits for 512 places: a sample is four products of 16-bit numbers and no 64-bit one. tidesynth_interpolate4 0 (a
+// test's, or a port's to save the time): the straight line
+#ifndef TIDESYNTH_INTERPOLATE4
+#define TIDESYNTH_INTERPOLATE4 1
+#endif
+static int tidesynth_interpolate4 = TIDESYNTH_INTERPOLATE4;
+static short tidesynth_weights[512][4];
+static int tidesynth_weights_ready;
+static void tidesynth_weights_init(void)
+{
+	static const double far4[6] = { -0.000002927, -0.226149498, -0.028974128, 0.259678758, 0.025903245, -0.030459361 }, near4[6] = { 0.000002259, 1.019326608, 0.626818898, -0.582828321, -0.139020831, 0.075705964 };
+	int i, k;
+	for (i = 0; i < 512; i++)
+	{
+		double x = (i + 0.5) / 512.0, y = 1.0 - x, w[4] = { 0, 0, 0, 0 }, sum;
+		int whole = 16384;
+		for (k = 5; k >= 0; k--) { w[0] = w[0] * y + far4[k]; w[1] = w[1] * y + near4[k]; w[2] = w[2] * x + near4[k]; w[3] = w[3] * x + far4[k]; }
+		sum = w[0] + w[1] + w[2] + w[3];
+		for (k = 0; k < 4; k++) { double q = w[k] / sum * 16384.0; tidesynth_weights[i][k] = (short)(q < 0 ? q - 0.5 : q + 0.5); whole -= tidesynth_weights[i][k]; }
+		tidesynth_weights[i][x < 0.5 ? 1 : 2] = (short)(tidesynth_weights[i][x < 0.5 ? 1 : 2] + whole); // (a steady level stays exactly itself)
+	}
+	tidesynth_weights_ready = 1;
+}
 #endif
 static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, float* outputBuffer, int numSamples)
 {
@@ -1672,7 +1699,31 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 					}
 					const unsigned int stepI = fixStepI, stepF = fixStepF;
 					unsigned int endI = region->end, loopLen = tmpLoopEnd - tmpLoopStart + 1;
-					if (isLooping)
+					if (tidesynth_interpolate4)
+					{
+						// (inside, all four are there to read; at the sample's ends and a loop's, one by one)
+						const unsigned int first = region->offset + 1, last = (isLooping ? tmpLoopEnd : endI) - 2, inside = (last > first ? last - first : 0);
+						for (; m < blockSamples && ipos < endI; m++)
+						{
+							const short* w = tidesynth_weights[frac >> 23];
+							if (ipos - first < inside)
+							{
+								const short* p = input + ipos;
+								q13[m] = (w[0] * p[-1] + w[1] * p[0] + w[2] * p[1] + w[3] * p[2]) >> 1;
+							}
+							else
+							{
+								unsigned int i1 = ipos + 1, i2 = ipos + 2;
+								if (isLooping) { if (i1 > tmpLoopEnd) i1 = tmpLoopStart; i2 = i1 + 1; if (i2 > tmpLoopEnd) i2 = tmpLoopStart; }
+								else if (i1 >= endI) i1 = i2 = endI - 1;
+								else if (i2 >= endI) i2 = endI - 1;
+								q13[m] = (w[0] * input[ipos > region->offset ? ipos - 1 : ipos] + w[1] * input[ipos] + w[2] * input[i1] + w[3] * input[i2]) >> 1;
+							}
+							frac += stepF; ipos += stepI + (frac < stepF);
+							if (isLooping && ipos > tmpLoopEnd) ipos -= loopLen;
+						}
+					}
+					else if (isLooping)
 					{
 						for (; m < blockSamples && ipos < endI; m++)
 						{
@@ -1959,6 +2010,9 @@ TIDESYNTHDEF void tidesynth_set_output(tidesynth* f, enum TideSynthOutputMode ou
 {
 #ifndef TIDESYNTH_NO_FAST_MATH
 	if (!tidesynth_exp2_ready) tidesynth_exp2_init();   // (TideSynth: tidesynth_exp2's tables, before the first block is rendered)
+#endif
+#ifndef TIDESYNTH_NO_FIXED_RESAMPLE
+	if (!tidesynth_weights_ready) tidesynth_weights_init();
 #endif
 	f->outputmode = outputmode;
 	f->outSampleRate = (float)(samplerate >= 1 ? samplerate : 44100.0f);

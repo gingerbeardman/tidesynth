@@ -1717,6 +1717,19 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 					{
 						// (inside, all four are there to read; at the sample's ends and a loop's, one by one)
 						const unsigned int first = region->offset + 1, last = (isLooping ? tmpLoopEnd : endI) - 2, inside = (last > first ? last - first : 0);
+						if (ipos - first < inside && ((unsigned long long)(stepI + 1) * blockSamples) < inside - (ipos - first))
+						{
+							// (nearly every block: all of it inside, nothing to ask of each sample)
+							unsigned long long pos = ((unsigned long long)ipos << 32) | frac;
+							const unsigned long long step = ((unsigned long long)stepI << 32) | stepF;
+							for (; m < blockSamples; m++)
+							{
+								const short *w = tidesynth_weights[(unsigned int)pos >> 23], *p = input + (unsigned int)(pos >> 32);
+								q13[m] = (w[0] * p[-1] + w[1] * p[0] + w[2] * p[1] + w[3] * p[2]) >> 1;
+								pos += step;
+							}
+							ipos = (unsigned int)(pos >> 32); frac = (unsigned int)pos;
+						}
 						for (; m < blockSamples && ipos < endI; m++)
 						{
 							const short* w = tidesynth_weights[frac >> 23];

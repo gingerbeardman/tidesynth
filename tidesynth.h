@@ -1910,7 +1910,10 @@ TIDESYNTHDEF int tidesynth_note_on(tidesynth* f, int preset_index, int key, floa
 		// Setup lowpass filter.
 		lowpassFc = (region->initialFilterFc <= 13500 ? tidesynth_cents2Hertz((float)region->initialFilterFc) / f->outSampleRate : 1.0f);
 		lowpassFilterQDB = region->initialFilterQ / 10.0f;
-		voice->lowpass.QInv = 1.0 / TIDESYNTH_POW(10.0, (lowpassFilterQDB / 20.0));
+		// (TideSynth: the resonance is counted from a filter without any (Q 0.707, 3.01 dB down at the cutoff), and half of
+		// it comes off the note's level, the specification's 8.1.3 for initialFilterQ: a resonant note is no louder for it)
+		voice->lowpass.QInv = 1.0 / TIDESYNTH_POW(10.0, ((lowpassFilterQDB - 3.01f) / 20.0));
+		voice->noteGainDB -= lowpassFilterQDB * 0.5f;
 		voice->lowpass.z1 = voice->lowpass.z2 = 0;
 		voice->lowpass.fresSet = 0;
 		voice->keptSet = 0;

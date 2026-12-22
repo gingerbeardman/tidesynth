@@ -1265,6 +1265,10 @@ static int tidesynth_load_samples(void** pRawBuffer, short** pFloatBuffer, unsig
 	#endif
 }
 
+// TideSynth (2026-12-21): a volume envelope's decay or release time is the time to fall 96 dB (FluidSynth's; the
+// specification says 100), so its level falls by e^-11.05 over it; TinySoundFont's 80 dB, LinuxSampler's, rang longer
+#define TIDESYNTH_ENVELOPE_FALL 11.0524f
+
 static int tidesynth_voice_envelope_release_samples(struct tidesynth_voice_envelope* e, float outSampleRate)
 {
 	return (int)((e->parameters.release <= 0 ? TIDESYNTH_FASTRELEASETIME : e->parameters.release) * outSampleRate);
@@ -1289,11 +1293,6 @@ static void tidesynth_voice_envelope_nextsegment(struct tidesynth_voice_envelope
 			e->samplesUntilNextSegment = (int)(e->parameters.attack * outSampleRate);
 			if (e->samplesUntilNextSegment > 0)
 			{
-				if (!e->isAmpEnv)
-				{
-					//mod env attack duration scales with velocity (velocity of 1 is full duration, max velocity is 0.125 times duration)
-					e->samplesUntilNextSegment = (int)(e->parameters.attack * ((145 - e->midiVelocity) / 144.0f) * outSampleRate);
-				}
 				e->segment = TIDESYNTH_SEGMENT_ATTACK;
 				e->segmentIsExponential = TIDESYNTH_FALSE;
 				e->level = 0.0f;
@@ -1320,9 +1319,8 @@ static void tidesynth_voice_envelope_nextsegment(struct tidesynth_voice_envelope
 				e->level = 1.0f;
 				if (e->isAmpEnv)
 				{
-					// I don't truly understand this; just following what LinuxSampler does.
-					float mysterySlope = -9.226f / e->samplesUntilNextSegment;
-					e->slope = TIDESYNTH_EXPF(mysterySlope);
+					float logSlope = -TIDESYNTH_ENVELOPE_FALL / e->samplesUntilNextSegment;
+					e->slope = TIDESYNTH_EXPF(logSlope);
 					e->segmentIsExponential = TIDESYNTH_TRUE;
 					if (e->parameters.sustain > 0.0f)
 					{
@@ -1331,7 +1329,7 @@ static void tidesynth_voice_envelope_nextsegment(struct tidesynth_voice_envelope
 						// get to zero, not to the sustain level.  The SFZ spec is not that
 						// specific about what "decay" means, so perhaps it's really supposed
 						// to specify the time to reach the sustain level.
-						e->samplesUntilNextSegment = (int)(TIDESYNTH_LOG(e->parameters.sustain) / mysterySlope);
+						e->samplesUntilNextSegment = (int)(TIDESYNTH_LOG(e->parameters.sustain) / logSlope);
 					}
 				}
 				else
@@ -1355,9 +1353,8 @@ static void tidesynth_voice_envelope_nextsegment(struct tidesynth_voice_envelope
 			e->samplesUntilNextSegment = tidesynth_voice_envelope_release_samples(e, outSampleRate);
 			if (e->isAmpEnv)
 			{
-				// I don't truly understand this; just following what LinuxSampler does.
-				float mysterySlope = -9.226f / e->samplesUntilNextSegment;
-				e->slope = TIDESYNTH_EXPF(mysterySlope);
+				float logSlope = -TIDESYNTH_ENVELOPE_FALL / e->samplesUntilNextSegment;
+				e->slope = TIDESYNTH_EXPF(logSlope);
 				e->segmentIsExponential = TIDESYNTH_TRUE;
 			}
 			else
@@ -1406,6 +1403,17 @@ static void tidesynth_voice_envelope_process(struct tidesynth_voice_envelope* e,
 	}
 	if ((e->samplesUntilNextSegment -= numSamples) <= 0)
 		tidesynth_voice_envelope_nextsegment(e, e->segment, outSampleRate);
+}
+
+// the modulation envelope as the pitch and the filter hear it: its attack is convex (the specification's 8.1.3,
+// attackModEnv), quick off the bottom and slow to the top; the rest of it straight
+static float tidesynth_voice_modenv_level(const struct tidesynth_voice_envelope* e)
+{
+	float x;
+	if (e->segment != TIDESYNTH_SEGMENT_ATTACK) return e->level;
+	x = e->level;
+	x = (x <= 0.004f ? 0.0f : 1.0f + (5.0f / 12.0f) * (float)TIDESYNTH_LOG10(x));
+	return (x < 0.0f ? 0.0f : x);
 }
 
 static void tidesynth_voice_lowpass_setup(struct tidesynth_voice_lowpass* e, float Fc)
@@ -1557,13 +1565,13 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 
 	while (numSamples)
 	{
-		float gainMono, gainLeft, gainRight;
+		float gainMono, gainLeft, gainRight, modEnv = (updateModEnv ? tidesynth_voice_modenv_level(&v->modenv) : 0.0f);
 		int blockSamples = (numSamples > TIDESYNTH_RENDER_EFFECTSAMPLEBLOCK ? TIDESYNTH_RENDER_EFFECTSAMPLEBLOCK : numSamples);
 		numSamples -= blockSamples;
 
 		if (dynamicLowpass)
 		{
-			float fres = tmpInitialFilterFc + v->modlfo.level * tmpModLfoToFilterFc + v->modenv.level * tmpModEnvToFilterFc;
+			float fres = tmpInitialFilterFc + v->modlfo.level * tmpModLfoToFilterFc + modEnv * tmpModEnvToFilterFc;
 #ifndef TIDESYNTH_NO_POW_CACHE
 			// (TideSynth: the same cutoff as the block before, a held or sustained envelope's: the filter is already
 			// set for it, to the bit; a powf, a tan and a division a block otherwise)
@@ -1601,7 +1609,7 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 		if (tidesynth_fast_math)
 		{
 			if (dynamicPitchRatio)
-				pitchRatio = tidesynth_exp2((v->pitchInputTimecents + (v->modlfo.level * tmpModLfoToPitch + v->viblfo.level * tmpVibLfoToPitch + v->modenv.level * tmpModEnvToPitch)) * (1.0 / 1200.0)) * v->pitchOutputFactor;
+				pitchRatio = tidesynth_exp2((v->pitchInputTimecents + (v->modlfo.level * tmpModLfoToPitch + v->viblfo.level * tmpVibLfoToPitch + modEnv * tmpModEnvToPitch)) * (1.0 / 1200.0)) * v->pitchOutputFactor;
 			if (dynamicGain)
 			{
 				float db = v->noteGainDB + (v->modlfo.level * tmpModLfoToVolume);
@@ -1612,7 +1620,7 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 		{
 #endif
 		if (dynamicPitchRatio)
-			pitchRatio = tidesynth_timecents2Secsd(v->pitchInputTimecents + (v->modlfo.level * tmpModLfoToPitch + v->viblfo.level * tmpVibLfoToPitch + v->modenv.level * tmpModEnvToPitch)) * v->pitchOutputFactor;
+			pitchRatio = tidesynth_timecents2Secsd(v->pitchInputTimecents + (v->modlfo.level * tmpModLfoToPitch + v->viblfo.level * tmpVibLfoToPitch + modEnv * tmpModEnvToPitch)) * v->pitchOutputFactor;
 
 		if (dynamicGain)
 			noteGain = tidesynth_decibelsToGain(v->noteGainDB + (v->modlfo.level * tmpModLfoToVolume));

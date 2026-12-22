@@ -1270,6 +1270,7 @@ static int tidesynth_load_samples(void** pRawBuffer, short** pFloatBuffer, unsig
 // TideSynth (2026-12-21): a volume envelope's decay or release time is the time to fall 96 dB (FluidSynth's; the
 // specification says 100), so its level falls by e^-11.05 over it; TinySoundFont's 80 dB, LinuxSampler's, rang longer
 #define TIDESYNTH_ENVELOPE_FALL 11.0524f
+#define TIDESYNTH_INAUDIBLE 4e-5f
 
 static int tidesynth_voice_envelope_release_samples(struct tidesynth_voice_envelope* e, float outSampleRate)
 {
@@ -1773,7 +1774,9 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 				break;
 		}
 
-		if (tmpSourceSamplePosition >= tmpSampleEndDbl || v->ampenv.segment == TIDESYNTH_SEGMENT_DONE)
+		// (TideSynth: a note decayed or dying away under 88 dB below its peak is over: it held a voice, silent, for as long
+		// as its key was down)
+		if (tmpSourceSamplePosition >= tmpSampleEndDbl || v->ampenv.segment == TIDESYNTH_SEGMENT_DONE || (v->ampenv.segment >= TIDESYNTH_SEGMENT_DECAY && v->ampenv.level < TIDESYNTH_INAUDIBLE))
 		{
 			tidesynth_voice_kill(v);
 			return;

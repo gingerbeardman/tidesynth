@@ -2,7 +2,7 @@
 #include "miniaudio_io.h"
 
 #define TSF_IMPLEMENTATION
-#include "../tsf.h"
+#include "../tidesynth.h"
 
 #define TML_IMPLEMENTATION
 #include "../tml.h"

@@ -2,7 +2,7 @@
 #include "miniaudio_io.h"
 
 #define TSF_IMPLEMENTATION
-#include "../tsf.h"
+#include "../tidesynth.h"
 
 // Holds the global instance pointer
 static tsf* g_TinySoundFont;

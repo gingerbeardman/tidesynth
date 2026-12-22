@@ -97,7 +97,7 @@
     <ClCompile Include="example2.c" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="..\tsf.h" />
+    <ClInclude Include="..\tidesynth.h" />
     <ClInclude Include="miniaudio_io.h" />
   </ItemGroup>
 </Project>

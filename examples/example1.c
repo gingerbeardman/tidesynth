@@ -1,5 +1,5 @@
 #define TSF_IMPLEMENTATION
-#include "../tsf.h"
+#include "../tidesynth.h"
 
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio_io.h"

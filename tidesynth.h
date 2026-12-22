@@ -22,7 +22,7 @@
    NOT YET IMPLEMENTED
      - Support for ChorusEffectsSend and ReverbEffectsSend generators
      - Better low-pass filter without lowering performance too much
-     - Support for modulators
+     - Modulators from controllers other than the mod wheel, and any controller's effect on a note already sounding
 
    LICENSE (MIT)
 
@@ -348,6 +348,8 @@ struct tidesynth
 	float outSampleRate;
 	float globalGainDB;
 	int* refCount;
+	struct tidesynth_mod* mods; // every region's modulators, one after another (region->modFirst, modNum)
+	int modNum, modMax;
 };
 
 #ifndef TIDESYNTH_NO_STDIO
@@ -439,6 +441,9 @@ struct tidesynth_voice_envelope { unsigned char segment, segmentIsExponential : 
 struct tidesynth_voice_lowpass { double QInv, a0, a1, b1, b2, z1, z2; TIDESYNTH_BOOL active; float fres; char fresSet; };   // (fres, fresSet: the cutoff the dynamic filter was last set for, tidesynth_voice_render)
 struct tidesynth_voice_lfo { int samplesUntil; float level, delta; };
 
+// TideSynth (2026-12-21): a modulator (the specification's 8.2): amount x source x amount source, added to a generator
+struct tidesynth_mod { tidesynth_u16 src, dst, amtSrc, transform; float amount; };
+
 struct tidesynth_region
 {
 	int loop_mode;
@@ -454,6 +459,7 @@ struct tidesynth_region
 	int freqModLFO, modLfoToPitch;
 	float delayVibLFO;
 	int freqVibLFO, vibLfoToPitch;
+	int modFirst, modNum; // its modulators in tidesynth's mods
 };
 
 struct tidesynth_preset
@@ -477,12 +483,16 @@ struct tidesynth_voice
 	struct tidesynth_voice_lfo modlfo, viblfo;
 	// (TideSynth: the voice's own last pitch ratio and gain, and what they were worked out from: tidesynth_voice_render)
 	double keptPitchFor, keptPitch; float keptGainFor, keptGain; char keptSet;
+	// (TideSynth: the region as this note's modulators leave it, tidesynth_voice_modulate: region points at it when they
+	// change anything, so the rendering reads one set of generators either way)
+	struct tidesynth_region own; char regionIsOwn;
 };
 
 struct tidesynth_channel
 {
 	unsigned short presetIndex, bank, pitchWheel, midiPan, midiVolume, midiExpression, midiRPN, midiData : 14, sustain : 1;
 	float panOffset, gainDB, pitchRange, tuning;
+	unsigned char modWheel; // controller 1, for the notes that start from now on
 };
 
 struct tidesynth_channels
@@ -815,6 +825,132 @@ static void tidesynth_region_envtosecs(struct tidesynth_envelope* p, TIDESYNTH_B
 	else p->sustain = 1.0f - (p->sustain / 1000.0f);
 }
 
+// ---- TideSynth (2026-12-21): modulators ----
+// A font says how its instruments answer the player with modulators: GeneralUser GS opens a slap bass's filter with the
+// velocity, and gives each instrument its own velocity curve. They are gathered for each region when the font loads and
+// worked out once, when a note starts: every one in the font that is not an effect's send has the velocity or the key as
+// its source, which a note never changes. Nothing is added to the rendering of a sample or a block.
+//  - The defaults (8.4) a font may replace: velocity to attenuation and to the filter, the mod wheel to the vibrato (its
+//    place at the note's start). The volume, pan, expression and pitch bend ones are the channel's own code here.
+//  - An instrument's zone replaces its global zone's or a default with the same source, destination and amount source; a
+//    preset's (its zone over its global zone) is added on top (9.5).
+enum { TIDESYNTH_MOD_VELATT = 0x0502, TIDESYNTH_MOD_VELFC = 0x0102, TIDESYNTH_MOD_WHEEL = 0x0081, TIDESYNTH_MOD_ZONEMAX = 64 };
+struct tidesynth_modlist { struct tidesynth_mod m[TIDESYNTH_MOD_ZONEMAX]; int n; };
+
+static void tidesynth_modlist_set(struct tidesynth_modlist* l, tidesynth_u16 src, tidesynth_u16 dst, tidesynth_s16 amount, tidesynth_u16 amtSrc, tidesynth_u16 transform)
+{
+	int i;
+	for (i = 0; i < l->n; i++)
+		if (l->m[i].src == src && l->m[i].dst == dst && l->m[i].amtSrc == amtSrc && l->m[i].transform == transform) break;
+	if (i == TIDESYNTH_MOD_ZONEMAX) return;
+	if (i == l->n) l->n++;
+	l->m[i].src = src; l->m[i].dst = dst; l->m[i].amtSrc = amtSrc; l->m[i].transform = transform; l->m[i].amount = amount;
+}
+
+// the generators a modulator can move here (the rest of the font's are left out as it loads)
+static float* tidesynth_mod_target(struct tidesynth_region* r, int dst, float* asFloat, int** asInt)
+{
+	*asInt = TIDESYNTH_NULL;
+	switch (dst)
+	{
+		case  5: *asInt = &r->modLfoToPitch;    break;
+		case  6: *asInt = &r->vibLfoToPitch;    break;
+		case  7: *asInt = &r->modEnvToPitch;    break;
+		case  8: *asInt = &r->initialFilterFc;  break;
+		case  9: *asInt = &r->initialFilterQ;   break;
+		case 10: *asInt = &r->modLfoToFilterFc; break;
+		case 11: *asInt = &r->modEnvToFilterFc; break;
+		case 13: *asInt = &r->modLfoToVolume;   break;
+		case 52: *asInt = &r->tune;             break;
+		case 26: return &r->modenv.attack;
+		case 27: return &r->modenv.hold;
+		case 28: return &r->modenv.decay;
+		case 30: return &r->modenv.release;
+		case 34: return &r->ampenv.attack;
+		case 35: return &r->ampenv.hold;
+		case 36: return &r->ampenv.decay;
+		case 38: return &r->ampenv.release;
+		case 48: return asFloat; // (the attenuation: the note's own gain takes it)
+	}
+	return TIDESYNTH_NULL;
+}
+
+static int tidesynth_region_addmods(tidesynth* f, struct tidesynth_region* region, const struct tidesynth_modlist* l)
+{
+	int i; float att; int* asInt;
+	for (i = 0; i < l->n; i++)
+	{
+		const struct tidesynth_mod* m = &l->m[i];
+		int cc = (m->src & 0x80 ? m->src & 0x7F : -1);
+		if (!m->amount || (cc >= 0 && cc != 1) || (cc < 0 && (m->src & 0x7F) != 2 && (m->src & 0x7F) != 3)) continue;
+		if (!tidesynth_mod_target(region, m->dst, &att, &asInt) && !asInt) continue;
+		if (f->modNum == f->modMax)
+		{
+			struct tidesynth_mod* more = (struct tidesynth_mod*)TIDESYNTH_REALLOC(f->mods, (f->modMax + 256) * sizeof(struct tidesynth_mod));
+			if (!more) return 0;
+			f->mods = more; f->modMax += 256;
+		}
+		f->mods[f->modNum++] = *m;
+		region->modNum++;
+	}
+	return 1;
+}
+
+// a source's value, 0 to 1 (or -1 to 1), by its flags: bit 8 turned round, bit 9 both ways, bits 10 up the curve (8.2)
+static float tidesynth_mod_source(tidesynth_u16 op, int key, int vel, int modWheel)
+{
+	float x, s = 1.0f;
+	int index = op & 0x7F, type = op >> 10;
+	if (op & 0x80) { if (index != 1) return 0.0f; x = modWheel / 127.0f; }
+	else if (index == 0) return 1.0f;
+	else if (index == 2) x = vel / 127.0f;
+	else if (index == 3) x = key / 127.0f;
+	else return 0.0f;
+	if (op & 0x100) x = 1.0f - x;
+	if (type == 3) return (x >= 0.5f ? 1.0f : (op & 0x200 ? -1.0f : 0.0f));
+	if (op & 0x200) { x = 2.0f * x - 1.0f; if (x < 0) { x = -x; s = -1.0f; } }
+	if (type == 1) x = (x >= 1.0f ? 1.0f : -(5.0f / 12.0f) * (float)TIDESYNTH_LOG10(1.0f - x));       // concave: 96 dB of squared level
+	else if (type == 2) x = (x <= 0.0f ? 0.0f : 1.0f + (5.0f / 12.0f) * (float)TIDESYNTH_LOG10(x));   // convex
+	return s * (x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x);
+}
+
+static float tidesynth_modulate_seconds(float seconds, float timecents)
+{
+	timecents += (seconds > 0 ? (float)(1200.0 * 3.32192809488736234787 * TIDESYNTH_LOG10(seconds)) : -12000.0f);
+	return (timecents < -11950.0f ? 0.0f : tidesynth_timecents2Secsf(timecents > 8000.0f ? 8000.0f : timecents));
+}
+
+// the note's modulators into the voice: its region changed where they change it; the attenuation they ask for, dB
+static float tidesynth_voice_modulate(tidesynth* f, struct tidesynth_voice* v, struct tidesynth_region* region, int key, int vel, int modWheel)
+{
+	struct tidesynth_mod *m = f->mods + region->modFirst, *mEnd = m + region->modNum;
+	float attenuation = 0;
+	v->region = region;
+	v->regionIsOwn = 0;
+	for (; m != mEnd; m++)
+	{
+		float amount, *asFloat; int* asInt;
+		amount = m->amount * tidesynth_mod_source(m->src, key, vel, modWheel);
+		if (amount) amount *= tidesynth_mod_source(m->amtSrc, key, vel, modWheel);
+		if (!amount) continue;
+		if (m->transform == 2 && amount < 0) amount = -amount;
+		if (m->dst == 48) { attenuation += amount; continue; }
+		if (!v->regionIsOwn) { v->own = *region; v->region = &v->own; v->regionIsOwn = 1; }
+		asFloat = tidesynth_mod_target(&v->own, m->dst, TIDESYNTH_NULL, &asInt);
+		if (asInt) *asInt += (int)(amount + (amount < 0 ? -0.5f : 0.5f));
+		else if ((asFloat == &v->own.ampenv.hold && v->own.ampenv.keynumToHold) || (asFloat == &v->own.ampenv.decay && v->own.ampenv.keynumToDecay)
+			|| (asFloat == &v->own.modenv.hold && v->own.modenv.keynumToHold) || (asFloat == &v->own.modenv.decay && v->own.modenv.keynumToDecay)) *asFloat += amount; // (still in timecents)
+		else *asFloat = tidesynth_modulate_seconds(*asFloat, amount);
+	}
+	if (v->regionIsOwn)
+	{
+		if (v->own.initialFilterFc < 1500) v->own.initialFilterFc = 1500; else if (v->own.initialFilterFc > 13500) v->own.initialFilterFc = 13500;
+		if (v->own.initialFilterQ < 0) v->own.initialFilterQ = 0; else if (v->own.initialFilterQ > 960) v->own.initialFilterQ = 960;
+		if (v->own.modEnvToFilterFc < -12000) v->own.modEnvToFilterFc = -12000; else if (v->own.modEnvToFilterFc > 12000) v->own.modEnvToFilterFc = 12000;
+	}
+	return attenuation * 0.1f; // (a modulator's centibels are whole ones, not the generator's 0.4)
+}
+
 static int tidesynth_load_presets(tidesynth* res, struct tidesynth_hydra *hydra, unsigned int fontSampleCount)
 {
 	enum { GenInstrument = 41, GenKeyRange = 43, GenVelRange = 44, GenSampleID = 53 };
@@ -831,6 +967,8 @@ static int tidesynth_load_presets(tidesynth* res, struct tidesynth_hydra *hydra,
 		struct tidesynth_preset* preset;
 		struct tidesynth_hydra_pbag *ppbag, *ppbagEnd;
 		struct tidesynth_region globalRegion;
+		struct tidesynth_modlist globalMods, presetMods, instMods, zoneMods;
+		globalMods.n = 0;
 		for (otherphdr = hydra->phdrs; otherphdr != pphdrMax; otherphdr++)
 		{
 			if (otherphdr == pphdr || otherphdr->bank > pphdr->bank) continue;
@@ -886,7 +1024,11 @@ static int tidesynth_load_presets(tidesynth* res, struct tidesynth_hydra *hydra,
 		{
 			struct tidesynth_hydra_pgen *ppgen, *ppgenEnd; struct tidesynth_hydra_inst *pinst; struct tidesynth_hydra_ibag *pibag, *pibagEnd; struct tidesynth_hydra_igen *pigen, *pigenEnd;
 			struct tidesynth_region presetRegion = globalRegion;
+			struct tidesynth_hydra_pmod *ppmod, *ppmodEnd;
 			int hadGenInstrument = 0;
+			presetMods = globalMods;
+			for (ppmod = hydra->pmods + ppbag->modNdx, ppmodEnd = hydra->pmods + ppbag[1].modNdx; ppmod < ppmodEnd; ppmod++)
+				tidesynth_modlist_set(&presetMods, ppmod->modSrcOper, ppmod->modDestOper, ppmod->modAmount, ppmod->modAmtSrcOper, ppmod->modTransOper);
 
 			// Generators.
 			for (ppgen = hydra->pgens + ppbag->genNdx, ppgenEnd = hydra->pgens + ppbag[1].genNdx; ppgen != ppgenEnd; ppgen++)
@@ -899,12 +1041,20 @@ static int tidesynth_load_presets(tidesynth* res, struct tidesynth_hydra *hydra,
 					if (whichInst >= hydra->instNum) continue;
 
 					tidesynth_region_clear(&instRegion, TIDESYNTH_FALSE);
+					instMods.n = 0;
+					tidesynth_modlist_set(&instMods, TIDESYNTH_MOD_VELATT, 48, 960, 0, 0);
+					tidesynth_modlist_set(&instMods, TIDESYNTH_MOD_VELFC, 8, -2400, 0, 0);
+					tidesynth_modlist_set(&instMods, TIDESYNTH_MOD_WHEEL, 6, 50, 0, 0);
 					pinst = &hydra->insts[whichInst];
 					for (pibag = hydra->ibags + pinst->instBagNdx, pibagEnd = hydra->ibags + pinst[1].instBagNdx; pibag != pibagEnd; pibag++)
 					{
 						// Generators.
 						struct tidesynth_region zoneRegion = instRegion;
+						struct tidesynth_hydra_imod *pimod, *pimodEnd;
 						int hadSampleID = 0;
+						zoneMods = instMods;
+						for (pimod = hydra->imods + pibag->instModNdx, pimodEnd = hydra->imods + pibag[1].instModNdx; pimod < pimodEnd; pimod++)
+							tidesynth_modlist_set(&zoneMods, pimod->modSrcOper, pimod->modDestOper, pimod->modAmount, pimod->modAmtSrcOper, pimod->modTransOper);
 						for (pigen = hydra->igens + pibag->instGenNdx, pigenEnd = hydra->igens + pibag[1].instGenNdx; pigen != pigenEnd; pigen++)
 						{
 							if (pigen->genOper == GenSampleID)
@@ -944,6 +1094,10 @@ static int tidesynth_load_presets(tidesynth* res, struct tidesynth_hydra *hydra,
 								if (zoneRegion.end && zoneRegion.end < fontSampleCount) zoneRegion.end++;
 								else zoneRegion.end = fontSampleCount;
 
+								zoneRegion.modFirst = res->modNum;
+								zoneRegion.modNum = 0;
+								if (!tidesynth_region_addmods(res, &zoneRegion, &zoneMods) || !tidesynth_region_addmods(res, &zoneRegion, &presetMods)) return 0;
+
 								preset->regions[region_index] = zoneRegion;
 								region_index++;
 								hadSampleID = 1;
@@ -953,22 +1107,22 @@ static int tidesynth_load_presets(tidesynth* res, struct tidesynth_hydra *hydra,
 
 						// Handle instrument's global zone.
 						if (pibag == hydra->ibags + pinst->instBagNdx && !hadSampleID)
+						{
 							instRegion = zoneRegion;
-
-						// Modulators (TODO)
-						//if (ibag->instModNdx < ibag[1].instModNdx) addUnsupportedOpcode("any modulator");
+							instMods = zoneMods;
+						}
 					}
 					hadGenInstrument = 1;
 				}
 				else tidesynth_region_operator(&presetRegion, ppgen->genOper, &ppgen->genAmount, TIDESYNTH_NULL);
 			}
 
-			// Modulators (TODO)
-			//if (pbag->modNdx < pbag[1].modNdx) addUnsupportedOpcode("any modulator");
-
 			// Handle preset's global zone.
 			if (ppbag == hydra->pbags + pphdr->presetBagNdx && !hadGenInstrument)
+			{
 				globalRegion = presetRegion;
+				globalMods = presetMods;
+			}
 		}
 	}
 	return 1;
@@ -1745,6 +1899,7 @@ TIDESYNTHDEF void tidesynth_close(tidesynth* f)
 		struct tidesynth_preset *preset = f->presets, *presetEnd = preset + f->presetNum;
 		for (; preset != presetEnd; preset++) TIDESYNTH_FREE(preset->regions);
 		TIDESYNTH_FREE(f->presets);
+		TIDESYNTH_FREE(f->mods);
 		TIDESYNTH_FREE(f->fontSamples);
 		TIDESYNTH_FREE(f->refCount);
 	}
@@ -1809,26 +1964,30 @@ TIDESYNTHDEF int tidesynth_set_max_voices(tidesynth* f, int max_voices)
 	struct tidesynth_voice *newVoices = (struct tidesynth_voice*)TIDESYNTH_REALLOC(f->voices, newVoiceNum * sizeof(struct tidesynth_voice));
 	if (!newVoices) return 0;
 	f->voices = newVoices;
+	for (i = 0; i < f->voiceNum; i++) if (f->voices[i].regionIsOwn) f->voices[i].region = &f->voices[i].own; // (moved with their voices)
+	i = f->voiceNum;
 	f->voiceNum = f->maxVoiceNum = newVoiceNum;
 	for (; i < max_voices; i++)
-		f->voices[i].playingPreset = -1;
+		f->voices[i].playingPreset = -1, f->voices[i].regionIsOwn = 0;
 	return 1;
 }
 
 TIDESYNTHDEF int tidesynth_note_on(tidesynth* f, int preset_index, int key, float vel)
 {
-	short midiVelocity = (short)(vel * 127);
+	short midiVelocity = (short)(vel * 127 + 0.5f); // (rounded: b / 127.0f * 127 falls short of b for some velocities)
+	int modWheel = (f->channels ? f->channels->channels[f->channels->activeChannel].modWheel : 0);
 	unsigned int voicePlayIndex;
-	struct tidesynth_region *region, *regionEnd;
+	struct tidesynth_region *region, *fontRegion, *regionEnd;
 
 	if (preset_index < 0 || preset_index >= f->presetNum) return 1;
 	if (vel <= 0.0f) { tidesynth_note_off(f, preset_index, key); return 1; }
 
 	// Play all matching regions.
 	voicePlayIndex = f->voicePlayIndex++;
-	for (region = f->presets[preset_index].regions, regionEnd = region + f->presets[preset_index].regionNum; region != regionEnd; region++)
+	for (fontRegion = f->presets[preset_index].regions, regionEnd = fontRegion + f->presets[preset_index].regionNum; fontRegion != regionEnd; fontRegion++)
 	{
 		struct tidesynth_voice *voice, *v, *vEnd; TIDESYNTH_BOOL doLoop; float lowpassFilterQDB, lowpassFc;
+		region = fontRegion;
 		if (key < region->lokey || key > region->hikey || midiVelocity < region->lovel || midiVelocity > region->hivel) continue;
 
 		voice = TIDESYNTH_NULL, v = f->voices, vEnd = v + f->voiceNum;
@@ -1873,15 +2032,17 @@ TIDESYNTHDEF int tidesynth_note_on(tidesynth* f, int preset_index, int key, floa
 				f->voices = newVoices;
 				voice = &f->voices[f->voiceNum - 4];
 				voice[1].playingPreset = voice[2].playingPreset = voice[3].playingPreset = -1;
+				for (v = newVoices; v != voice; v++) if (v->regionIsOwn) v->region = &v->own; // (moved with their voices)
+				voice[0].regionIsOwn = voice[1].regionIsOwn = voice[2].regionIsOwn = voice[3].regionIsOwn = 0;
 			}
 		}
 
-		voice->region = region;
+		voice->noteGainDB = f->globalGainDB - region->attenuation - tidesynth_voice_modulate(f, voice, region, key, midiVelocity, modWheel);
+		region = voice->region; // (as modulated: the font's own, or the voice's)
 		voice->playingPreset = preset_index;
 		voice->playingKey = key;
 		voice->playIndex = voicePlayIndex;
 		voice->heldSustain = 0;
-		voice->noteGainDB = f->globalGainDB - region->attenuation - tidesynth_gainToDecibels(1.0f / vel);
 
 		if (f->channels)
 		{
@@ -2058,6 +2219,7 @@ static struct tidesynth_channel* tidesynth_channel_init(tidesynth* f, int channe
 		c->gainDB = 0.0f;
 		c->pitchRange = 2.0f;
 		c->tuning = 0.0f;
+		c->modWheel = 0;
 	}
 	return &f->channels->channels[channel];
 }
@@ -2272,6 +2434,7 @@ TIDESYNTHDEF int tidesynth_channel_midi_control(tidesynth* f, int channel, int c
 		case 100 /*RPN_LSB*/         : c->midiRPN = (unsigned short)(((c->midiRPN == 0xFFFF ? 0 : c->midiRPN) & 0x3F80) |  control_value); return 1;
 		case  98 /*NRPN_LSB*/        : c->midiRPN = 0xFFFF; return 1;
 		case  99 /*NRPN_MSB*/        : c->midiRPN = 0xFFFF; return 1;
+		case   1 /*MODULATION*/      : c->modWheel = (unsigned char)control_value; return 1;
 		case  64 /*SUSTAIN*/         : tidesynth_channel_set_sustain(f, channel, (int)(control_value >= 64)); return 1;
 		case 120 /*ALL_SOUND_OFF*/   : tidesynth_channel_sounds_off_all(f, channel); return 1;
 		case 123 /*ALL_NOTES_OFF*/   : tidesynth_channel_note_off_all(f, channel);   return 1;
@@ -2281,6 +2444,7 @@ TIDESYNTHDEF int tidesynth_channel_midi_control(tidesynth* f, int channel, int c
 			c->bank = 0;
 			c->midiRPN = 0xFFFF;
 			c->midiData = 0;
+			c->modWheel = 0;
 			tidesynth_channel_set_volume(f, channel, 1.0f);
 			tidesynth_channel_set_pan(f, channel, 0.5f);
 			tidesynth_channel_set_pitchrange(f, channel, 2.0f);

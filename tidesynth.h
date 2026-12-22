@@ -863,6 +863,7 @@ static float* tidesynth_mod_target(struct tidesynth_region* r, int dst, float* a
 	*asInt = TIDESYNTH_NULL;
 	switch (dst)
 	{
+		case  0: *asInt = (int*)&r->offset;     break; // (tidesynth_voice_modulate keeps it inside the sample)
 		case  5: *asInt = &r->modLfoToPitch;    break;
 		case  6: *asInt = &r->vibLfoToPitch;    break;
 		case  7: *asInt = &r->modEnvToPitch;    break;
@@ -948,7 +949,8 @@ static float tidesynth_voice_modulate(tidesynth* f, struct tidesynth_voice* v, s
 		if (m->dst == 16) { send += amount; continue; }
 		if (!v->regionIsOwn) { v->own = *region; v->region = &v->own; v->regionIsOwn = 1; }
 		asFloat = tidesynth_mod_target(&v->own, m->dst, TIDESYNTH_NULL, &asInt);
-		if (asInt) *asInt += (int)(amount + (amount < 0 ? -0.5f : 0.5f));
+		if (m->dst == 0) { double o = (double)v->own.offset + amount; v->own.offset = (o < 0 ? 0 : o > v->own.end ? v->own.end : (unsigned int)o); }
+		else if (asInt) *asInt += (int)(amount + (amount < 0 ? -0.5f : 0.5f));
 		else if ((asFloat == &v->own.ampenv.hold && v->own.ampenv.keynumToHold) || (asFloat == &v->own.ampenv.decay && v->own.ampenv.keynumToDecay)
 			|| (asFloat == &v->own.modenv.hold && v->own.modenv.keynumToHold) || (asFloat == &v->own.modenv.decay && v->own.modenv.keynumToDecay)) *asFloat += amount; // (still in timecents)
 		else *asFloat = tidesynth_modulate_seconds(*asFloat, amount);

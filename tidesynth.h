@@ -20,7 +20,7 @@
    [OPTIONAL] #define TIDESYNTH_POW, TIDESYNTH_POWF, TIDESYNTH_EXPF, TIDESYNTH_LOG, TIDESYNTH_TAN, TIDESYNTH_LOG10, TIDESYNTH_SQRTF to avoid math.h
 
    NOT YET IMPLEMENTED
-     - ChorusEffectsSend; ReverbEffectsSend is given out as a mono send (tidesynth_set_send), the reverb is the caller's
+     - ChorusEffectsSend
      - Modulators from controllers other than the mod wheel, and any controller's effect on a note already sounding
 
    LICENSE (MIT)
@@ -199,9 +199,20 @@ TIDESYNTHDEF int tidesynth_active_voice_count(tidesynth* f);
 TIDESYNTHDEF void tidesynth_render_short(tidesynth* f, short* buffer, int samples, int flag_mixing CPP_DEFAULT0);
 TIDESYNTHDEF void tidesynth_render_float(tidesynth* f, float* buffer, int samples, int flag_mixing CPP_DEFAULT0);
 
-// Give the renders from now on a buffer for the reverb's send: mono, as many samples as each render's, which the voices
-// add to, each by its instrument's own ReverbEffectsSend and controller 91 (the caller clears it, and runs the reverb).
-// NULL: none
+// The reverb: a room, fed by each instrument as much as the SoundFont and controller 91 ask. On from the start.
+//   flag_active: 0 for none (no memory, no time), otherwise on
+//   room_size: 0.0 to 1.0, how long it rings: 1.1 to 16 seconds (default 0.5, 2.6 seconds)
+//   damping: 0.0 to 1.0, how much sooner the treble dies away (default 0.3)
+//   width: 0.0 (mono) to 1.0 (default 0.8)
+//   level: 1.0 for as loud as the send (default 0.7)
+//   (tidesynth_set_reverb returns 0 if the allocation of its delay lines failed, otherwise 1. Neither is safe to call
+//   while another thread renders. Call them after tidesynth_set_output: at another sample rate the lines are made again)
+TIDESYNTHDEF int tidesynth_set_reverb(tidesynth* f, int flag_active);
+TIDESYNTHDEF void tidesynth_set_reverb_params(tidesynth* f, float room_size, float damping, float width, float level);
+
+// To run a reverb of your own instead, give the renders from now on a buffer for its send: mono, as many samples as each render's, which the voices
+// add to, each by its instrument's own ReverbEffectsSend and controller 91 (the caller clears it, and runs the reverb; the one
+// here rests meanwhile). NULL: none
 TIDESYNTHDEF void tidesynth_set_send(tidesynth* f, float* buffer);
 
 // Higher level channel based functions, set up channel parameters
@@ -358,6 +369,9 @@ struct tidesynth
 	float* send;                // the next render's reverb send, mono (tidesynth_set_send), or none
 	struct tidesynth_mod* mods; // every region's modulators, one after another (region->modFirst, modNum)
 	int modNum, modMax;
+	struct tidesynth_reverb* reverb; // its delay lines, made when first needed
+	float reverbRoom, reverbDamp, reverbWidth, reverbLevel;
+	char reverbOff;
 };
 
 #ifndef TIDESYNTH_NO_STDIO
@@ -1896,6 +1910,156 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 	if (tmpLowpass.active || dynamicLowpass) v->lowpass = tmpLowpass;
 }
 
+// ---- TideSynth (2026-12-22): the reverb ----
+// Eight delay lines, each feeding all of them again through a Householder matrix (every line less a quarter of their
+// sum: no multiplication by it, and nothing lost), a gain for the tail's length and a one-pole low-pass for its treble
+// in each: a feedback delay network, after Jot and Chaigne (1991). Where each line is read from drifts slowly, or some
+// pitches would fall between the room's resonances and get next to none. Three all-pass filters before it thicken the first
+// echoes. It is mono in, stereo out: the lines are added with one set of signs for the left and another for the right.
+// Two thirds of a Freeverb's work, and 73 KB at 44.1 kHz. Its length, treble, width and level at each setting
+// were matched to what FluidSynth 2.6's gives, by measurement; none of its code is here.
+#define TIDESYNTH_REVERB_LINES 8
+#define TIDESYNTH_REVERB_DIFFUSERS 3
+#define TIDESYNTH_REVERB_BLOCK 64
+#define TIDESYNTH_REVERB_CHUNK 256
+struct tidesynth_reverb_line { float* buf; int size, at; float gain, low, phase, drift; };
+struct tidesynth_reverb
+{
+	struct tidesynth_reverb_line lines[TIDESYNTH_REVERB_LINES], diffusers[TIDESYNTH_REVERB_DIFFUSERS];
+	float rate, damp, direct, cross; // (direct, cross: a side's own sum and the other's, for the width)
+	float swing, depth;              // the lines' drift: its speed a sample, and half its reach in samples
+	int tail, left;                  // samples it rings for once nothing goes in, and those left of them
+	float send[TIDESYNTH_REVERB_CHUNK];
+};
+
+static void tidesynth_reverb_setup(tidesynth* f)
+{
+	struct tidesynth_reverb* r = f->reverb;
+	double room = f->reverbRoom, seconds, damp, gain, narrow;
+	int i;
+	if (!r) return;
+	seconds = TIDESYNTH_POW(2.718281828, 0.134 + room * (0.594 + room * 2.08));
+	for (i = 0; i < TIDESYNTH_REVERB_LINES; i++) r->lines[i].gain = (float)TIDESYNTH_POW(10.0, -3.0 * r->lines[i].size / (seconds * r->rate));
+	damp = (f->reverbDamp > 0 ? 0.545 * TIDESYNTH_POW(f->reverbDamp, 1.73) : 0.0);
+	r->damp = (float)(damp > 0 ? TIDESYNTH_POW(damp, 44100.0 / r->rate) : 0.0);
+	gain = f->reverbLevel * TIDESYNTH_POW(10.0, -0.476 - 0.18 * room); // (a longer tail a little quieter)
+	narrow = 0.5 * (f->reverbWidth < 1.0f ? TIDESYNTH_POW(1.0 - f->reverbWidth, 0.6) : 0.0);
+	r->direct = (float)(gain * (1.0 - narrow));
+	r->cross  = (float)(gain * narrow);
+	r->tail = (int)((seconds * 1.6 + 0.2) * r->rate); // (96 dB down)
+}
+
+// the delay lines for the output's rate; 0 if there is no memory for them
+static int tidesynth_reverb_prepare(tidesynth* f)
+{
+	static const short lengths[TIDESYNTH_REVERB_LINES + TIDESYNTH_REVERB_DIFFUSERS] = { 1129, 1373, 1621, 1933, 2243, 2647, 3079, 3581, 556, 341, 142 }; // (at 44.1 kHz, no factor in common)
+	struct tidesynth_reverb* r;
+	int i, total = 0, size[TIDESYNTH_REVERB_LINES + TIDESYNTH_REVERB_DIFFUSERS];
+	float* buf;
+	if (f->reverb && f->reverb->rate == f->outSampleRate) return 1;
+	TIDESYNTH_FREE(f->reverb);
+	f->reverb = TIDESYNTH_NULL;
+	for (i = 0; i < TIDESYNTH_REVERB_LINES + TIDESYNTH_REVERB_DIFFUSERS; i++)
+	{
+		size[i] = (int)(lengths[i] * f->outSampleRate / 44100.0f);
+		if (size[i] < TIDESYNTH_REVERB_BLOCK * 2) size[i] = TIDESYNTH_REVERB_BLOCK * 2; // (a block is read whole, its drift too, before it is written)
+		total += size[i];
+	}
+	r = (struct tidesynth_reverb*)TIDESYNTH_MALLOC(sizeof(struct tidesynth_reverb) + total * sizeof(float));
+	if (!r) return 0;
+	TIDESYNTH_MEMSET(r, 0, sizeof(struct tidesynth_reverb) + total * sizeof(float));
+	buf = (float*)(r + 1);
+	for (i = 0; i < TIDESYNTH_REVERB_LINES + TIDESYNTH_REVERB_DIFFUSERS; i++)
+	{
+		struct tidesynth_reverb_line* l = (i < TIDESYNTH_REVERB_LINES ? &r->lines[i] : &r->diffusers[i - TIDESYNTH_REVERB_LINES]);
+		l->buf = buf; l->size = size[i]; buf += size[i];
+	}
+	r->rate = f->outSampleRate;
+	r->swing = 1.0f * 4.0f / r->rate;
+	r->depth = 10.0f * (r->rate < 88200.0f ? r->rate / 44100.0f : 2.0f);
+	for (i = 0; i < TIDESYNTH_REVERB_LINES; i++) { r->lines[i].phase = i * 0.5f - 2.0f; r->lines[i].drift = r->depth * (1.0f + r->lines[i].phase * (2.0f - (r->lines[i].phase < 0 ? -r->lines[i].phase : r->lines[i].phase))); }
+	f->reverb = r;
+	tidesynth_reverb_setup(f);
+	return 1;
+}
+
+// n samples of the send (r->send, up to a chunk) through it, added to the output
+static void tidesynth_reverb_render(struct tidesynth_reverb* r, enum TideSynthOutputMode mode, float* outL, float* outR, int n)
+{
+	static const signed char signL[TIDESYNTH_REVERB_LINES] = { 1, 1, -1, -1, 1, 1, -1, -1 }, signR[TIDESYNTH_REVERB_LINES] = { 1, -1, -1, 1, 1, -1, -1, 1 };
+	const float damp = r->damp, direct = r->direct, cross = r->cross, *in = r->send;
+	while (n > 0)
+	{
+		float line[TIDESYNTH_REVERB_LINES][TIDESYNTH_REVERB_BLOCK], x[TIDESYNTH_REVERB_BLOCK], sum[TIDESYNTH_REVERB_BLOCK], left[TIDESYNTH_REVERB_BLOCK], right[TIDESYNTH_REVERB_BLOCK];
+		int i, k, m = (n < TIDESYNTH_REVERB_BLOCK ? n : TIDESYNTH_REVERB_BLOCK);
+		for (k = 0; k < m; k++) x[k] = in[k] + 1e-18f; // (far below hearing: it keeps a tail's end out of denormals, slow on many CPUs)
+		for (i = 0; i < TIDESYNTH_REVERB_DIFFUSERS; i++)
+		{
+			struct tidesynth_reverb_line* l = &r->diffusers[i];
+			float* buf = l->buf; int at = l->at, size = l->size;
+			for (k = 0; k < m; k++) { float d = buf[at], y = x[k] + d * 0.5f; buf[at] = y; x[k] = d - y * 0.5f; if (++at == size) at = 0; }
+			l->at = at;
+		}
+		for (k = 0; k < m; k++) sum[k] = left[k] = right[k] = 0;
+		for (i = 0; i < TIDESYNTH_REVERB_LINES; i++)
+		{
+			struct tidesynth_reverb_line* l = &r->lines[i];
+			const float* buf = l->buf; int at, size = l->size;
+			float low = l->low, fresh = l->gain * (1.0f - damp), *o = line[i], from = l->drift, to, step, cur;
+			// (where it is read from drifts, a straight line's worth over each block of a slow swing there and back)
+			l->phase += r->swing * (1.0f + 0.13f * i) * m;
+			if (l->phase >= 2.0f) l->phase -= 4.0f;
+			to = r->depth * (1.0f + l->phase * (2.0f - (l->phase < 0 ? -l->phase : l->phase))); // (a parabola each way, near a sine)
+			l->drift = to;
+			step = (to - from) / m;
+			at = l->at + (int)from; from -= (int)from;
+			if (at >= size) at -= size;
+			cur = buf[at];
+			for (k = 0; k < m; k++)
+			{
+				float next;
+				if (++at == size) at = 0;
+				next = buf[at];
+				low = (cur + (next - cur) * from) * fresh + low * damp;
+				o[k] = low; sum[k] += low; cur = next; from += step;
+			}
+			l->low = low;
+			if (signL[i] > 0) for (k = 0; k < m; k++) left[k]  += o[k]; else for (k = 0; k < m; k++) left[k]  -= o[k];
+			if (signR[i] > 0) for (k = 0; k < m; k++) right[k] += o[k]; else for (k = 0; k < m; k++) right[k] -= o[k];
+		}
+		for (k = 0; k < m; k++) x[k] -= sum[k] * (2.0f / TIDESYNTH_REVERB_LINES);
+		for (i = 0; i < TIDESYNTH_REVERB_LINES; i++)
+		{
+			struct tidesynth_reverb_line* l = &r->lines[i];
+			float *buf = l->buf, *o = line[i]; int at = l->at, size = l->size;
+			for (k = 0; k < m; k++) { buf[at] = x[k] + o[k]; if (++at == size) at = 0; }
+			l->at = at;
+		}
+		if (mode == TIDESYNTH_STEREO_INTERLEAVED) for (k = 0; k < m; k++) { outL[0] += left[k] * direct + right[k] * cross; outL[1] += right[k] * direct + left[k] * cross; outL += 2; }
+		else if (mode == TIDESYNTH_STEREO_UNWEAVED) for (k = 0; k < m; k++) { *outL++ += left[k] * direct + right[k] * cross; *outR++ += right[k] * direct + left[k] * cross; }
+		else { const float mono = (direct + cross) * 0.70710678f; for (k = 0; k < m; k++) *outL++ += (left[k] + right[k]) * mono; }
+		in += m; n -= m;
+	}
+}
+
+TIDESYNTHDEF int tidesynth_set_reverb(tidesynth* f, int flag_active)
+{
+	f->reverbOff = !flag_active;
+	if (flag_active) return tidesynth_reverb_prepare(f);
+	TIDESYNTH_FREE(f->reverb);
+	f->reverb = TIDESYNTH_NULL;
+	return 1;
+}
+
+TIDESYNTHDEF void tidesynth_set_reverb_params(tidesynth* f, float room_size, float damping, float width, float level)
+{
+	f->reverbRoom  = (room_size < 0.0f ? 0.0f : room_size > 1.0f ? 1.0f : room_size);
+	f->reverbDamp  = (damping   < 0.0f ? 0.0f : damping   > 1.0f ? 1.0f : damping);
+	f->reverbWidth = (width     < 0.0f ? 0.0f : width     > 1.0f ? 1.0f : width);
+	f->reverbLevel = (level     < 0.0f ? 0.0f : level);
+	tidesynth_reverb_setup(f);
+}
+
 TIDESYNTHDEF tidesynth* tidesynth_load(struct tidesynth_stream* stream)
 {
 	tidesynth* res = TIDESYNTH_NULL;
@@ -1975,6 +2139,7 @@ TIDESYNTHDEF tidesynth* tidesynth_load(struct tidesynth_stream* stream)
 		res = (tidesynth*)TIDESYNTH_MALLOC(sizeof(tidesynth));
 		if (res) TIDESYNTH_MEMSET(res, 0, sizeof(tidesynth));
 		if (!res || !tidesynth_load_presets(res, &hydra, smplCount)) goto out_of_memory;
+		res->reverbRoom = 0.5f; res->reverbDamp = 0.3f; res->reverbWidth = 0.8f; res->reverbLevel = 0.7f; // (what GeneralUser GS's author recommends)
 		res->outSampleRate = 44100.0f;
 		res->fontSamples = floatBuffer;
 		floatBuffer = TIDESYNTH_NULL; // don't free below
@@ -2010,6 +2175,7 @@ TIDESYNTHDEF tidesynth* tidesynth_copy(tidesynth* f)
 	res->voiceNum = 0;
 	res->channels = TIDESYNTH_NULL;
 	res->send = TIDESYNTH_NULL;
+	res->reverb = TIDESYNTH_NULL;
 	(*res->refCount)++;
 	return res;
 }
@@ -2026,6 +2192,7 @@ TIDESYNTHDEF void tidesynth_close(tidesynth* f)
 		TIDESYNTH_FREE(f->fontSamples);
 		TIDESYNTH_FREE(f->refCount);
 	}
+	TIDESYNTH_FREE(f->reverb);
 	TIDESYNTH_FREE(f->channels);
 	TIDESYNTH_FREE(f->voices);
 	TIDESYNTH_FREE(f);
@@ -2076,6 +2243,7 @@ TIDESYNTHDEF void tidesynth_set_output(tidesynth* f, enum TideSynthOutputMode ou
 	f->outputmode = outputmode;
 	f->outSampleRate = (float)(samplerate >= 1 ? samplerate : 44100.0f);
 	f->globalGainDB = global_gain_db;
+	if (!f->reverbOff) tidesynth_reverb_prepare(f); // (now, not in the first render)
 }
 
 TIDESYNTHDEF void tidesynth_set_volume(tidesynth* f, float global_volume)
@@ -2304,11 +2472,27 @@ TIDESYNTHDEF void tidesynth_set_send(tidesynth* f, float* buffer)
 
 TIDESYNTHDEF void tidesynth_render_float(tidesynth* f, float* buffer, int samples, int flag_mixing)
 {
-	struct tidesynth_voice *v = f->voices, *vEnd = v + f->voiceNum;
+	struct tidesynth_voice *v, *vEnd = f->voices + f->voiceNum;
+	struct tidesynth_reverb* r = (!f->reverbOff && !f->send && tidesynth_reverb_prepare(f) ? f->reverb : TIDESYNTH_NULL);
+	float* send = (r ? r->send : f->send);
+	int done, n;
 	if (!flag_mixing) TIDESYNTH_MEMSET(buffer, 0, (f->outputmode == TIDESYNTH_MONO ? 1 : 2) * sizeof(float) * samples);
-	for (; v != vEnd; v++)
-		if (v->playingPreset != -1)
-			tidesynth_voice_render(f, v, buffer, samples, samples, v->send > 0 ? f->send : TIDESYNTH_NULL);
+	// (with the reverb, a chunk of every voice and then the reverb of it: a whole number of the voices' own blocks, so
+	// they sound the same either way; without, all of it at once)
+	for (done = 0; done < samples; done += n)
+	{
+		float* out = buffer + (f->outputmode == TIDESYNTH_STEREO_INTERLEAVED ? done * 2 : done);
+		n = (r && samples - done > TIDESYNTH_REVERB_CHUNK ? TIDESYNTH_REVERB_CHUNK : samples - done);
+		if (r) { TIDESYNTH_MEMSET(send, 0, n * sizeof(float)); r->left -= n; }
+		for (v = f->voices; v != vEnd; v++)
+			if (v->playingPreset != -1)
+			{
+				if (r && v->send > 0) r->left = r->tail;
+				tidesynth_voice_render(f, v, out, n, samples, v->send > 0 ? send : TIDESYNTH_NULL);
+			}
+		if (r && r->left > 0) tidesynth_reverb_render(r, f->outputmode, out, out + samples, n);
+		else if (r) r->left = 0;
+	}
 }
 
 static void tidesynth_channel_setup_voice(tidesynth* f, struct tidesynth_voice* v)

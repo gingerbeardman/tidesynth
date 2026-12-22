@@ -65,6 +65,7 @@ The starting point is TinySoundFont as of November 2026 ([a3621a1](https://githu
 - **Half the sample memory:** samples stay as the 16-bit PCM in the font rather than being converted to floats.
 - **Fixed-point resampling:** done a block at a time, without converting between integers and floats for every sample.
 - **Fewer slow maths calls:** the powers and tangents needed for every block are kept until they change, or come from quick table and series versions.
+- **GameCube and Wii:** in stereo, the samples are blended and mixed with the CPU's paired-single instructions. In my game this takes about a quarter off the time spent on music on a real Wii.
 - **Silent voices end early:** a note that has faded 88 dB below its peak gives up its voice. ([#73](https://github.com/schellingb/TinySoundFont/issues/73))
 - **Big-endian support:** fonts load on machines like the Wii. (also proposed in [PR #125](https://github.com/schellingb/TinySoundFont/pull/125))
 

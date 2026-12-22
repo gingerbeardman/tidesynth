@@ -2461,8 +2461,8 @@ TIDESYNTHDEF int tidesynth_channel_midi_control(tidesynth* f, int channel, int c
 	}
 	return 1;
 TCMC_SET_VOLUME:
-	//Raising to the power of 3 seems to result in a decent sounding volume curve for MIDI
-	tidesynth_channel_set_volume(f, channel, TIDESYNTH_POWF((c->midiVolume / 16383.0f) * (c->midiExpression / 16383.0f), 3.0f));
+	// (TideSynth: each squared, the specification's 8.4.5 and 8.4.9 and General MIDI's 40 log10; the original cubed them)
+	{ float g = (c->midiVolume / 16383.0f) * (c->midiExpression / 16383.0f); tidesynth_channel_set_volume(f, channel, g * g); }
 	return 1;
 TCMC_SET_PAN:
 	tidesynth_channel_set_pan(f, channel, c->midiPan / 16383.0f);

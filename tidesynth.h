@@ -1568,6 +1568,66 @@ static void tidesynth_weights_init(void)
 	tidesynth_weights_ready = 1;
 }
 #endif
+// TideSynth (2026-12-22): on the GameCube and the Wii (GEKKO), the four-sample interpolation and the mix by the CPU's
+// paired singles: two 16-bit samples or weights are read from memory straight into a pair of floats, where each sample
+// was four integer multiplications and a trip through memory to become a float. The same sound to a hundredth of a
+// 16-bit step. Interleaved stereo only. Quantisation registers 6 and 7 are taken for it (libogc's threads keep the
+// registers' second halves). TIDESYNTH_NO_PAIRED: without
+#if defined(GEKKO) && !defined(TIDESYNTH_NO_PAIRED) && !defined(TIDESYNTH_NO_FIXED_RESAMPLE)
+#define TIDESYNTH_PAIRED 1
+static int tidesynth_paired = 1; // (0, a test's: the plain loops)
+static inline void tidesynth_paired_setup(void) // 6: 16-bit over 16384, the weights; 7: 16-bit as it is
+{
+	__asm__ volatile("mtspr 918,%0\n\tmtspr 919,%1\n\tisync" : : "r"(0x0E070E07), "r"(0x00070007));
+}
+// n samples from input at pos (32.32 fixed point) on, by step
+static inline void tidesynth_paired_four(float* out, const short* input, unsigned long long pos, unsigned long long step, int n)
+{
+	typedef struct { short s[4]; } four;
+	const short *p0, *p1, *w0, *w1;
+	float a, b, c, d, e, f, g, h;
+	for (; n >= 2; n -= 2, out += 2)
+	{
+		p0 = input + (unsigned int)(pos >> 32); w0 = tidesynth_weights[(unsigned int)pos >> 23]; pos += step;
+		p1 = input + (unsigned int)(pos >> 32); w1 = tidesynth_weights[(unsigned int)pos >> 23]; pos += step;
+		__asm__("psq_l %0,-2(%8),0,7\n\tpsq_l %1,0(%9),0,6\n\tpsq_l %4,-2(%10),0,7\n\tpsq_l %5,0(%11),0,6\n\t"
+			"ps_mul %0,%0,%1\n\tpsq_l %2,2(%8),0,7\n\tps_mul %4,%4,%5\n\tpsq_l %3,4(%9),0,6\n\tpsq_l %6,2(%10),0,7\n\tpsq_l %7,4(%11),0,6\n\t"
+			"ps_madd %0,%2,%3,%0\n\tps_madd %4,%6,%7,%4\n\tps_sum0 %0,%0,%0,%0\n\tps_sum0 %4,%4,%4,%4"
+			: "=&f"(a), "=&f"(b), "=&f"(c), "=&f"(d), "=&f"(e), "=&f"(f), "=&f"(g), "=&f"(h)
+			: "b"(p0), "b"(w0), "b"(p1), "b"(w1), "m"(*(const four*)(p0 - 1)), "m"(*(const four*)w0), "m"(*(const four*)(p1 - 1)), "m"(*(const four*)w1));
+		out[0] = a; out[1] = e;
+	}
+	if (n > 0)
+	{
+		p0 = input + (unsigned int)(pos >> 32); w0 = tidesynth_weights[(unsigned int)pos >> 23];
+		__asm__("psq_l %0,-2(%4),0,7\n\tpsq_l %1,0(%5),0,6\n\tpsq_l %2,2(%4),0,7\n\tpsq_l %3,4(%5),0,6\n\tps_mul %0,%0,%1\n\tps_madd %0,%2,%3,%0\n\tps_sum0 %0,%0,%0,%0"
+			: "=&f"(a), "=&f"(b), "=&f"(c), "=&f"(d) : "b"(p0), "b"(w0), "m"(*(const four*)(p0 - 1)), "m"(*(const four*)w0));
+		out[0] = a;
+	}
+}
+// n samples into the stereo mix by gains (left, right) and, with a send, into it by gainSend, in one pass
+static inline void tidesynth_paired_mix(float* out, float* send, const float* vals, int n, const float* gains, float gainSend)
+{
+	float g, o0, o1, v0, v1, s0, s1; int pairs = n >> 1;
+	if (pairs && send)
+	{
+		float *o = out - 2, *s = send - 1; const float* v = vals - 1;
+		__asm__ volatile("mtctr %10\n\tpsq_l %0,0(%11),0,0\n"
+			"1:\tlfs %3,4(%8)\n\tpsq_l %1,8(%7),0,0\n\tlfsu %4,8(%8)\n\tpsq_l %2,16(%7),0,0\n\tps_madds0 %1,%0,%3,%1\n\tlfs %5,4(%9)\n\tps_madds0 %2,%0,%4,%2\n\tlfs %6,8(%9)\n\t"
+			"fmadds %5,%3,%12,%5\n\tfmadds %6,%4,%12,%6\n\tpsq_st %1,8(%7),0,0\n\tpsq_stu %2,16(%7),0,0\n\tstfs %5,4(%9)\n\tstfsu %6,8(%9)\n\tbdnz 1b"
+			: "=&f"(g), "=&f"(o0), "=&f"(o1), "=&f"(v0), "=&f"(v1), "=&f"(s0), "=&f"(s1), "+&b"(o), "+&b"(v), "+&b"(s) : "r"(pairs), "b"(gains), "f"(gainSend) : "ctr", "memory");
+	}
+	else if (pairs)
+	{
+		float* o = out - 2; const float* v = vals - 1;
+		__asm__ volatile("mtctr %7\n\tpsq_l %0,0(%8),0,0\n"
+			"1:\tlfs %3,4(%6)\n\tpsq_l %1,8(%5),0,0\n\tlfsu %4,8(%6)\n\tpsq_l %2,16(%5),0,0\n\tps_madds0 %1,%0,%3,%1\n\tps_madds0 %2,%0,%4,%2\n\tpsq_st %1,8(%5),0,0\n\tpsq_stu %2,16(%5),0,0\n\tbdnz 1b"
+			: "=&f"(g), "=&f"(o0), "=&f"(o1), "=&f"(v0), "=&f"(v1), "+&b"(o), "+&b"(v) : "r"(pairs), "b"(gains) : "ctr", "memory");
+	}
+	if (n & 1) { out[2 * n - 2] += vals[n - 1] * gains[0]; out[2 * n - 1] += vals[n - 1] * gains[1]; if (send) send[n - 1] += vals[n - 1] * gainSend; }
+}
+#endif
+
 // rightOffset: unweaved, where the right channel starts from outputBuffer. outSend: the reverb's send, or none
 static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, float* outputBuffer, int numSamples, int rightOffset, float* outSend)
 {
@@ -1726,6 +1786,9 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 		if (pitchRatio >= 0.0 && pitchRatio < 32768.0 && tmpSourceSamplePosition >= 0.0 && tmpSourceSamplePosition < 1073741824.0)
 		{
 			int q13[TIDESYNTH_RENDER_EFFECTSAMPLEBLOCK], m = 0;
+#ifdef TIDESYNTH_PAIRED
+			float vals[TIDESYNTH_RENDER_EFFECTSAMPLEBLOCK]; int paired = 0; // (those of the block already floats)
+#endif
 			unsigned int ipos, frac;
 			if (fixOn) ipos = fixPos, frac = fixFrac;         // (the block before's: no trip through the double)
 			else
@@ -1749,6 +1812,9 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 					// (nearly every block: all of it inside, nothing to ask of each sample)
 					unsigned long long pos = ((unsigned long long)ipos << 32) | frac;
 					const unsigned long long step = ((unsigned long long)stepI << 32) | stepF;
+#ifdef TIDESYNTH_PAIRED
+					if (tidesynth_paired && f->outputmode == TIDESYNTH_STEREO_INTERLEAVED) { tidesynth_paired_four(vals, input, pos, step, blockSamples); pos += step * blockSamples; paired = m = blockSamples; }
+#endif
 					for (; m < blockSamples; m++)
 					{
 						const short *w = tidesynth_weights[(unsigned int)pos >> 23], *p = input + (unsigned int)(pos >> 32);
@@ -1798,6 +1864,23 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 			}
 			tmpSourceSamplePosition = (double)(int)ipos + (double)frac * (1.0 / 4294967296.0);
 			fixOn = 1; fixPos = ipos; fixFrac = frac;
+#ifdef TIDESYNTH_PAIRED
+			if (tidesynth_paired && f->outputmode == TIDESYNTH_STEREO_INTERLEAVED)
+			{
+				const float gains[2] = { gainLeft, gainRight };
+				for (int i = paired; i < m; i++) vals[i] = (float)q13[i] * (1.0f / 8192.0f);
+				if (tmpLowpass.active)
+				{
+					const double a0 = tmpLowpass.a0, a1 = tmpLowpass.a1, b1 = tmpLowpass.b1, b2 = tmpLowpass.b2;
+					double z1 = tmpLowpass.z1, z2 = tmpLowpass.z2;
+					for (int i = 0; i < m; i++) { double in = vals[i], out = in * a0 + z1; z1 = in * a1 + z2 - b1 * out; z2 = in * a0 - b2 * out; vals[i] = (float)out; }
+					tmpLowpass.z1 = z1; tmpLowpass.z2 = z2;
+				}
+				tidesynth_paired_mix(outL, outSend, vals, m, gains, gainSend);
+				outL += 2 * m; if (outSend) outSend += m;
+				goto BLOCK_RENDERED;
+			}
+#endif
 			if (outSend || f->outputmode != TIDESYNTH_STEREO_INTERLEAVED)
 			{
 				float vals[TIDESYNTH_RENDER_EFFECTSAMPLEBLOCK];
@@ -2479,6 +2562,9 @@ TIDESYNTHDEF void tidesynth_render_float(tidesynth* f, float* buffer, int sample
 	if (!flag_mixing) TIDESYNTH_MEMSET(buffer, 0, (f->outputmode == TIDESYNTH_MONO ? 1 : 2) * sizeof(float) * samples);
 	// (with the reverb, a chunk of every voice and then the reverb of it: a whole number of the voices' own blocks, so
 	// they sound the same either way; without, all of it at once)
+#ifdef TIDESYNTH_PAIRED
+	tidesynth_paired_setup();
+#endif
 	for (done = 0; done < samples; done += n)
 	{
 		float* out = buffer + (f->outputmode == TIDESYNTH_STEREO_INTERLEAVED ? done * 2 : done);

@@ -335,7 +335,7 @@ typedef char tidesynth_char20[20];
 struct tidesynth
 {
 	struct tidesynth_preset* presets;
-	float* fontSamples;
+	short* fontSamples; // 16-bit PCM as stored in the SF2 (local patch: was float, 2x the memory)
 	struct tidesynth_voice* voices;
 	struct tidesynth_channels* channels;
 
@@ -410,7 +410,18 @@ struct tidesynth_hydra_imod { tidesynth_u16 modSrcOper, modDestOper; tidesynth_s
 struct tidesynth_hydra_igen { tidesynth_u16 genOper; union tidesynth_hydra_genamount genAmount; };
 struct tidesynth_hydra_shdr { tidesynth_char20 sampleName; tidesynth_u32 start, end, startLoop, endLoop, sampleRate; tidesynth_u8 originalPitch; tidesynth_s8 pitchCorrection; tidesynth_u16 sampleLink, sampleType; };
 
+/* Big-endian hosts (the Wii): SF2 fields are little-endian, swap them after reading. */
+#if defined(__BIG_ENDIAN__) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#define TIDESYNTH_BIG_ENDIAN 1
+static void tidesynth_swap_field(void* p, int size) { unsigned char* b = (unsigned char*)p, t; if (size == 2) { t = b[0]; b[0] = b[1]; b[1] = t; } else if (size == 4) { t = b[0]; b[0] = b[3]; b[3] = t; t = b[1]; b[1] = b[2]; b[2] = t; } }
+#define TIDESYNTHR(FIELD) { stream->read(stream->data, &i->FIELD, sizeof(i->FIELD)); tidesynth_swap_field(&i->FIELD, (int)sizeof(i->FIELD)); }
+#define TIDESYNTH_RLO(a) ((a).range.hi)
+#define TIDESYNTH_RHI(a) ((a).range.lo)
+#else
 #define TIDESYNTHR(FIELD) stream->read(stream->data, &i->FIELD, sizeof(i->FIELD));
+#define TIDESYNTH_RLO(a) ((a).range.lo)
+#define TIDESYNTH_RHI(a) ((a).range.hi)
+#endif
 static void tidesynth_hydra_read_phdr(struct tidesynth_hydra_phdr* i, struct tidesynth_stream* stream) { TIDESYNTHR(presetName) TIDESYNTHR(preset) TIDESYNTHR(bank) TIDESYNTHR(presetBagNdx) TIDESYNTHR(library) TIDESYNTHR(genre) TIDESYNTHR(morphology) }
 static void tidesynth_hydra_read_pbag(struct tidesynth_hydra_pbag* i, struct tidesynth_stream* stream) { TIDESYNTHR(genNdx) TIDESYNTHR(modNdx) }
 static void tidesynth_hydra_read_pmod(struct tidesynth_hydra_pmod* i, struct tidesynth_stream* stream) { TIDESYNTHR(modSrcOper) TIDESYNTHR(modDestOper) TIDESYNTHR(modAmount) TIDESYNTHR(modAmtSrcOper) TIDESYNTHR(modTransOper) }
@@ -491,6 +502,9 @@ static TIDESYNTH_BOOL tidesynth_riffchunk_read(struct tidesynth_riffchunk* paren
 	if (parent && sizeof(tidesynth_fourcc) + sizeof(tidesynth_u32) > parent->size) return TIDESYNTH_FALSE;
 	if (!stream->read(stream->data, &chunk->id, sizeof(tidesynth_fourcc)) || *chunk->id <= ' ' || *chunk->id >= 'z') return TIDESYNTH_FALSE;
 	if (!stream->read(stream->data, &chunk->size, sizeof(tidesynth_u32))) return TIDESYNTH_FALSE;
+#ifdef TIDESYNTH_BIG_ENDIAN
+	tidesynth_swap_field(&chunk->size, 4);
+#endif
 	if (parent && sizeof(tidesynth_fourcc) + sizeof(tidesynth_u32) + chunk->size > parent->size) return TIDESYNTH_FALSE;
 	if (parent) parent->size -= sizeof(tidesynth_fourcc) + sizeof(tidesynth_u32) + chunk->size;
 	IsRiff = TIDESYNTH_FourCCEquals(chunk->id, "RIFF"), IsList = TIDESYNTH_FourCCEquals(chunk->id, "LIST");
@@ -630,8 +644,8 @@ static void tidesynth_region_operator(struct tidesynth_region* region, tidesynth
 			case GEN_INT:        ((         int*)region)[offset]  = amount->shortAmount;     return;
 			case GEN_UINT_ADD:   ((unsigned int*)region)[offset] += amount->shortAmount;     return;
 			case GEN_UINT_ADD15: ((unsigned int*)region)[offset] += amount->shortAmount<<15; return;
-			case GEN_KEYRANGE:   region->lokey = amount->range.lo; region->hikey = amount->range.hi; return;
-			case GEN_VELRANGE:   region->lovel = amount->range.lo; region->hivel = amount->range.hi; return;
+			case GEN_KEYRANGE:   region->lokey = TIDESYNTH_RLO(*amount); region->hikey = TIDESYNTH_RHI(*amount); return;
+			case GEN_VELRANGE:   region->lovel = TIDESYNTH_RLO(*amount); region->hivel = TIDESYNTH_RHI(*amount); return;
 			case GEN_LOOPMODE:   region->loop_mode       = ((amount->wordAmount&3) == 3 ? TIDESYNTH_LOOPMODE_SUSTAIN : ((amount->wordAmount&3) == 1 ? TIDESYNTH_LOOPMODE_CONTINUOUS : TIDESYNTH_LOOPMODE_NONE)); return;
 			case GEN_GROUP:      region->group           = amount->wordAmount;  return;
 			case GEN_KEYCENTER:  region->pitch_keycenter = amount->shortAmount; return;
@@ -749,8 +763,8 @@ static int tidesynth_load_presets(tidesynth* res, struct tidesynth_hydra *hydra,
 			struct tidesynth_hydra_pgen *ppgen, *ppgenEnd; struct tidesynth_hydra_inst *pinst; struct tidesynth_hydra_ibag *pibag, *pibagEnd; struct tidesynth_hydra_igen *pigen, *pigenEnd;
 			for (ppgen = hydra->pgens + ppbag->genNdx, ppgenEnd = hydra->pgens + ppbag[1].genNdx; ppgen != ppgenEnd; ppgen++)
 			{
-				if (ppgen->genOper == GenKeyRange) { plokey = ppgen->genAmount.range.lo; phikey = ppgen->genAmount.range.hi; continue; }
-				if (ppgen->genOper == GenVelRange) { plovel = ppgen->genAmount.range.lo; phivel = ppgen->genAmount.range.hi; continue; }
+				if (ppgen->genOper == GenKeyRange) { plokey = TIDESYNTH_RLO(ppgen->genAmount); phikey = TIDESYNTH_RHI(ppgen->genAmount); continue; }
+				if (ppgen->genOper == GenVelRange) { plovel = TIDESYNTH_RLO(ppgen->genAmount); phivel = TIDESYNTH_RHI(ppgen->genAmount); continue; }
 				if (ppgen->genOper != GenInstrument) continue;
 				if (ppgen->genAmount.wordAmount >= hydra->instNum) continue;
 				pinst = hydra->insts + ppgen->genAmount.wordAmount;
@@ -759,8 +773,8 @@ static int tidesynth_load_presets(tidesynth* res, struct tidesynth_hydra *hydra,
 					unsigned char ilokey = 0, ihikey = 127, ilovel = 0, ihivel = 127;
 					for (pigen = hydra->igens + pibag->instGenNdx, pigenEnd = hydra->igens + pibag[1].instGenNdx; pigen != pigenEnd; pigen++)
 					{
-						if (pigen->genOper == GenKeyRange) { ilokey = pigen->genAmount.range.lo; ihikey = pigen->genAmount.range.hi; continue; }
-						if (pigen->genOper == GenVelRange) { ilovel = pigen->genAmount.range.lo; ihivel = pigen->genAmount.range.hi; continue; }
+						if (pigen->genOper == GenKeyRange) { ilokey = TIDESYNTH_RLO(pigen->genAmount); ihikey = TIDESYNTH_RHI(pigen->genAmount); continue; }
+						if (pigen->genOper == GenVelRange) { ilovel = TIDESYNTH_RLO(pigen->genAmount); ihivel = TIDESYNTH_RHI(pigen->genAmount); continue; }
 						if (pigen->genOper == GenSampleID && ihikey >= plokey && ilokey <= phikey && ihivel >= plovel && ilovel <= phivel) preset->regionNum++;
 					}
 				}
@@ -870,9 +884,9 @@ static int tidesynth_load_presets(tidesynth* res, struct tidesynth_hydra *hydra,
 }
 
 #ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
-static int tidesynth_decode_ogg(const tidesynth_u8 *pSmpl, const tidesynth_u8 *pSmplEnd, float** pRes, tidesynth_u32* pResNum, tidesynth_u32* pResMax, tidesynth_u32 resInitial)
+static int tidesynth_decode_ogg(const tidesynth_u8 *pSmpl, const tidesynth_u8 *pSmplEnd, short** pRes, tidesynth_u32* pResNum, tidesynth_u32* pResMax, tidesynth_u32 resInitial)
 {
-	float *res = *pRes, *oldres; tidesynth_u32 resNum = *pResNum; tidesynth_u32 resMax = *pResMax; stb_vorbis *v;
+	short *res = *pRes, *oldres; tidesynth_u32 resNum = *pResNum; tidesynth_u32 resMax = *pResMax; stb_vorbis *v;
 
 	// Use whatever stb_vorbis API that is available (either pull or push)
 	#if !defined(STB_VORBIS_NO_PULLDATA_API) && !defined(STB_VORBIS_NO_FROMMEMORY)
@@ -902,21 +916,21 @@ static int tidesynth_decode_ogg(const tidesynth_u8 *pSmpl, const tidesynth_u8 *p
 		{
 			do { resMax += (resMax ? (resMax < 1048576 ? resMax : 1048576) : resInitial); } while (resNum > resMax);
 			oldres = res;
-			res = (float*)TIDESYNTH_REALLOC(res, resMax * sizeof(float));
+			res = (short*)TIDESYNTH_REALLOC(res, resMax * sizeof(short));
 			if (!res) { TIDESYNTH_FREE(oldres); stb_vorbis_close(v); return 0; }
 		}
-		TIDESYNTH_MEMCPY(res + resNum - n_samples, outputs[0], n_samples * sizeof(float));
+		{ int k; for (k = 0; k < n_samples; k++) { float x = outputs[0][k] * 32767.0f; res[resNum - n_samples + k] = (short)(x > 32767.0f ? 32767 : x < -32768.0f ? -32768 : x); } }
 	}
 	stb_vorbis_close(v);
 	*pRes = res; *pResNum = resNum; *pResMax = resMax;
 	return 1;
 }
 
-static int tidesynth_decode_sf3_samples(const void* rawBuffer, float** pFloatBuffer, unsigned int* pSmplCount, struct tidesynth_hydra *hydra)
+static int tidesynth_decode_sf3_samples(const void* rawBuffer, short** pFloatBuffer, unsigned int* pSmplCount, struct tidesynth_hydra *hydra)
 {
 	const tidesynth_u8* smplBuffer = (const tidesynth_u8*)rawBuffer;
 	tidesynth_u32 smplLength = *pSmplCount, resNum = 0, resMax = 0, resInitial = (smplLength > 0x100000 ? (smplLength & ~0xFFFFF) : 65536);
-	float *res = TIDESYNTH_NULL, *oldres;
+	short *res = TIDESYNTH_NULL, *oldres;
 	int i, shdrLast = hydra->shdrNum - 1, is_sf3 = 0;
 	for (i = 0; i <= shdrLast; i++)
 	{
@@ -940,7 +954,7 @@ static int tidesynth_decode_sf3_samples(const void* rawBuffer, float** pFloatBuf
 		}
 		else // raw PCM sample
 		{
-			float *out; short *in = (short*)smplBuffer + resNum, *inEnd; tidesynth_u32 oldResNum = resNum;
+			short *out; short *in = (short*)smplBuffer + resNum, *inEnd; tidesynth_u32 oldResNum = resNum;
 			if (is_sf3) // Fix up sample indices in shdr
 			{
 				tidesynth_u32 fix_offset = resNum - shdr->start;
@@ -960,28 +974,27 @@ static int tidesynth_decode_sf3_samples(const void* rawBuffer, float** pFloatBuf
 			{
 				do { resMax += (resMax ? (resMax < 1048576 ? resMax : 1048576) : resInitial); } while (resNum > resMax);
 				oldres = res;
-				res = (float*)TIDESYNTH_REALLOC(res, resMax * sizeof(float));
+				res = (short*)TIDESYNTH_REALLOC(res, resMax * sizeof(short));
 				if (!res) { TIDESYNTH_FREE(oldres); return 0; }
 			}
 
-			// Convert the samples from short to float
 			for (out = res + oldResNum; in < inEnd;)
-				*(out++) = (float)(*(in++) / 32767.0);
+				*(out++) = *(in++);
 		}
 	}
 
 	// Trim the sample buffer down then return success (unless out of memory)
-	if (!(*pFloatBuffer = (float*)TIDESYNTH_REALLOC(res, resNum * sizeof(float)))) *pFloatBuffer = res;
+	if (!(*pFloatBuffer = (short*)TIDESYNTH_REALLOC(res, resNum * sizeof(short)))) *pFloatBuffer = res;
 	*pSmplCount = resNum;
 	return (res ? 1 : 0);
 }
 #endif
 
-static int tidesynth_load_samples(void** pRawBuffer, float** pFloatBuffer, unsigned int* pSmplCount, struct tidesynth_riffchunk *chunkSmpl, struct tidesynth_stream* stream)
+static int tidesynth_load_samples(void** pRawBuffer, short** pFloatBuffer, unsigned int* pSmplCount, struct tidesynth_riffchunk *chunkSmpl, struct tidesynth_stream* stream)
 {
 	#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
 	// With OGG Vorbis support we cannot pre-allocate the memory for tidesynth_decode_sf3_samples
-	tidesynth_u32 resNum, resMax; float* oldres;
+	tidesynth_u32 resNum, resMax; short* oldres;
 	*pSmplCount = chunkSmpl->size;
 	*pRawBuffer = (void*)TIDESYNTH_MALLOC(*pSmplCount);
 	if (!*pRawBuffer || !stream->read(stream->data, *pRawBuffer, chunkSmpl->size)) return 0;
@@ -991,18 +1004,18 @@ static int tidesynth_load_samples(void** pRawBuffer, float** pFloatBuffer, unsig
 	resNum = resMax = 0;
 	if (!tidesynth_decode_ogg((tidesynth_u8*)*pRawBuffer, (tidesynth_u8*)*pRawBuffer + chunkSmpl->size, pFloatBuffer, &resNum, &resMax, 65536)) return 0;
 	oldres = *pFloatBuffer;
-	if (!(*pFloatBuffer = (float*)TIDESYNTH_REALLOC(*pFloatBuffer, resNum * sizeof(float)))) *pFloatBuffer = oldres;
+	if (!(*pFloatBuffer = (short*)TIDESYNTH_REALLOC(*pFloatBuffer, resNum * sizeof(short)))) *pFloatBuffer = oldres;
 	*pSmplCount = resNum;
 	return (*pFloatBuffer ? 1 : 0);
 	#else
-	// Inline convert the samples from short to float
-	float *res, *out; const short *in;
+	// Keep the samples as 16-bit PCM (swapped to host order on big-endian machines): render converts to float
 	(void)pRawBuffer;
 	*pSmplCount = chunkSmpl->size / (unsigned int)sizeof(short);
-	*pFloatBuffer = (float*)TIDESYNTH_MALLOC(*pSmplCount * sizeof(float));
-	if (!*pFloatBuffer || !stream->read(stream->data, *pFloatBuffer, chunkSmpl->size)) return 0;
-	for (res = *pFloatBuffer, out = res + *pSmplCount, in = (short*)res + *pSmplCount; out != res;)
-		*(--out) = (float)(*(--in) / 32767.0);
+	*pFloatBuffer = (short*)TIDESYNTH_MALLOC(*pSmplCount * sizeof(short));
+	if (!*pFloatBuffer || !stream->read(stream->data, *pFloatBuffer, *pSmplCount * (unsigned int)sizeof(short))) return 0;
+#ifdef TIDESYNTH_BIG_ENDIAN
+	{ unsigned short *w = (unsigned short*)*pFloatBuffer; unsigned int n; for (n = 0; n < *pSmplCount; n++) w[n] = (unsigned short)((w[n] >> 8) | (w[n] << 8)); }
+#endif
 	return 1;
 	#endif
 }
@@ -1225,7 +1238,7 @@ static void tidesynth_voice_calcpitchratio(struct tidesynth_voice* v, float pitc
 static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, float* outputBuffer, int numSamples)
 {
 	struct tidesynth_region* region = v->region;
-	float* input = f->fontSamples;
+	const short* input = f->fontSamples;
 	float* outL = outputBuffer;
 	float* outR = (f->outputmode == TIDESYNTH_STEREO_UNWEAVED ? outL + numSamples : TIDESYNTH_NULL);
 
@@ -1278,7 +1291,7 @@ static void tidesynth_voice_render(tidesynth* f, struct tidesynth_voice* v, floa
 		if (dynamicGain)
 			noteGain = tidesynth_decibelsToGain(v->noteGainDB + (v->modlfo.level * tmpModLfoToVolume));
 
-		gainMono = noteGain * v->ampenv.level;
+		gainMono = noteGain * v->ampenv.level * (1.0f / 32767.0f); // the samples are int16
 
 		// Update EG.
 		tidesynth_voice_envelope_process(&v->ampenv, blockSamples, tmpSampleRate);
@@ -1370,7 +1383,7 @@ TIDESYNTHDEF tidesynth* tidesynth_load(struct tidesynth_stream* stream)
 	struct tidesynth_riffchunk chunkList;
 	struct tidesynth_hydra hydra;
 	void* rawBuffer = TIDESYNTH_NULL;
-	float* floatBuffer = TIDESYNTH_NULL;
+	short* floatBuffer = TIDESYNTH_NULL;
 	tidesynth_u32 smplCount = 0;
 
 	if (!tidesynth_riffchunk_read(TIDESYNTH_NULL, &chunkHead, stream) || !TIDESYNTH_FourCCEquals(chunkHead.id, "sfbk"))

@@ -1499,6 +1499,20 @@ static void tidesynth_voice_endquick(tidesynth* f, struct tidesynth_voice* v)
 	}
 }
 
+// a pan of -0.5 to 0.5 as a gain for each side, cos and sin of a quarter turn: as FluidSynth and BASSMIDI have it
+// (TinySoundFont's square roots put what is panned part of the way too near the middle)
+static void tidesynth_voice_pan(struct tidesynth_voice* v, float pan)
+{
+	if      (pan <= -0.5f) { v->panFactorLeft = 1.0f; v->panFactorRight = 0.0f; }
+	else if (pan >=  0.5f) { v->panFactorLeft = 0.0f; v->panFactorRight = 1.0f; }
+	else
+	{
+		double x = TIDESYNTH_TAN((0.5 + pan) * (TIDESYNTH_PI * 0.5));
+		v->panFactorLeft = 1.0f / TIDESYNTH_SQRTF((float)(1.0 + x * x));
+		v->panFactorRight = (float)x * v->panFactorLeft;
+	}
+}
+
 static void tidesynth_voice_calcpitchratio(struct tidesynth_voice* v, float pitchShift, float outSampleRate)
 {
 	// (TideSynth: the scale tuning is the key's alone; the coarse and fine tuning are added as they are, as on the Sound Blaster)
@@ -2163,8 +2177,7 @@ TIDESYNTHDEF int tidesynth_note_on(tidesynth* f, int preset_index, int key, floa
 		{
 			tidesynth_voice_calcpitchratio(voice, 0, f->outSampleRate);
 			// The SFZ spec is silent about the pan curve, but a 3dB pan law seems common. This sqrt() curve matches what Dimension LE does; Alchemy Free seems closer to sin(adjustedPan * pi/2).
-			voice->panFactorLeft  = TIDESYNTH_SQRTF(0.5f - region->pan);
-			voice->panFactorRight = TIDESYNTH_SQRTF(0.5f + region->pan);
+			tidesynth_voice_pan(voice, region->pan);
 		}
 
 		// Offset/end.
@@ -2298,9 +2311,7 @@ static void tidesynth_channel_setup_voice(tidesynth* f, struct tidesynth_voice* 
 	v->playingChannel = f->channels->activeChannel;
 	v->noteGainDB += c->gainDB;
 	tidesynth_voice_calcpitchratio(v, (c->pitchWheel == 8192 ? c->tuning : ((c->pitchWheel / 16383.0f * c->pitchRange * 2.0f) - c->pitchRange + c->tuning)), f->outSampleRate);
-	if      (newpan <= -0.5f) { v->panFactorLeft = 1.0f; v->panFactorRight = 0.0f; }
-	else if (newpan >=  0.5f) { v->panFactorLeft = 0.0f; v->panFactorRight = 1.0f; }
-	else { v->panFactorLeft = TIDESYNTH_SQRTF(0.5f - newpan); v->panFactorRight = TIDESYNTH_SQRTF(0.5f + newpan); }
+	tidesynth_voice_pan(v, newpan);
 }
 
 static struct tidesynth_channel* tidesynth_channel_init(tidesynth* f, int channel)
@@ -2409,9 +2420,7 @@ TIDESYNTHDEF int tidesynth_channel_set_pan(tidesynth* f, int channel, float pan)
 		if (v->playingPreset != -1 && v->playingChannel == channel)
 		{
 			float newpan = v->region->pan + pan - 0.5f;
-			if      (newpan <= -0.5f) { v->panFactorLeft = 1.0f; v->panFactorRight = 0.0f; }
-			else if (newpan >=  0.5f) { v->panFactorLeft = 0.0f; v->panFactorRight = 1.0f; }
-			else { v->panFactorLeft = TIDESYNTH_SQRTF(0.5f - newpan); v->panFactorRight = TIDESYNTH_SQRTF(0.5f + newpan); }
+			tidesynth_voice_pan(v, newpan);
 		}
 	c->panOffset = pan - 0.5f;
 	return 1;

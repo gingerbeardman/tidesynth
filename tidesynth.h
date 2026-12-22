@@ -652,7 +652,7 @@ static void tidesynth_region_operator(struct tidesynth_region* region, tidesynth
 
 		_GEN_LIMIT_MASK      = 0xF0,
 		GEN_INT_LIMIT12K     = 0x10, //min -12000, max 12000
-		GEN_INT_LIMITFC      = 0x20, //min 1500, max 13500
+		GEN_INT_LIMITFC      = 0x20, //min 1500, max 13500, once a note's modulators are in (tidesynth_voice_modulate)
 		GEN_INT_LIMITQ       = 0x30, //min 0, max 960
 		GEN_INT_LIMIT960     = 0x40, //min -960, max 960
 		GEN_INT_LIMIT16K4500 = 0x50, //min -16000, max 4500
@@ -660,7 +660,7 @@ static void tidesynth_region_operator(struct tidesynth_region* region, tidesynth
 		GEN_FLOAT_LIMIT12K8K = 0x70, //min -12000, max 8000
 		GEN_FLOAT_LIMIT1200  = 0x80, //min -1200, max 1200
 		GEN_FLOAT_LIMITPAN   = 0x90, //* .001f, min -.5f, max .5f,
-		GEN_FLOAT_LIMITATTN  = 0xA0, //* .04f, min 0, max 57.6 (below)
+		GEN_FLOAT_LIMITATTN  = 0xA0, //* .04f, min 0, max 144.0 with the modulators'
 		GEN_FLOAT_MAX1000    = 0xB0, //min 0, max 1000
 		GEN_FLOAT_MAX1440    = 0xC0, //min 0, max 1440
 
@@ -769,7 +769,7 @@ static void tidesynth_region_operator(struct tidesynth_region* region, tidesynth
 						case GEN_FLOAT_LIMITPAN:   vfactor = 0.001f; vmin =     -0.5f; vmax =    0.5f; break;
 						// (TideSynth: a font's initialAttenuation in centibels is heard at 0.4 of itself, 0.04 dB each: the
 						// E-mu cards' way, which fonts are balanced for and FluidSynth follows. It was 0.01)
-						case GEN_FLOAT_LIMITATTN:  vfactor =  0.04f; vmin =      0.0f; vmax =   57.6f; break;
+						case GEN_FLOAT_LIMITATTN:  vfactor =  0.04f; vmin =   -144.0f; vmax =  144.0f; break; // (kept to 0 to 144 with the note's modulators)
 						case GEN_FLOAT_MAX1000:    vfactor =   1.0f; vmin =      0.0f; vmax = 1000.0f; break;
 						case GEN_FLOAT_MAX1440:    vfactor =   1.0f; vmin =      0.0f; vmax = 1440.0f; break;
 						default: continue;
@@ -786,7 +786,7 @@ static void tidesynth_region_operator(struct tidesynth_region* region, tidesynth
 					switch (genMetas[genOper].mode & _GEN_LIMIT_MASK)
 					{
 						case GEN_INT_LIMIT12K:     vmin = -12000; vmax = 12000; break;
-						case GEN_INT_LIMITFC:      vmin =   1500; vmax = 13500; break;
+						case GEN_INT_LIMITFC:      vmin = -32000; vmax = 32000; break; // (a preset may open a filter past 13500 for its modulators to close: GeneralUser GS's brass)
 						case GEN_INT_LIMITQ:       vmin =      0; vmax =   960; break;
 						case GEN_INT_LIMIT960:     vmin =   -960; vmax =   960; break;
 						case GEN_INT_LIMIT16K4500: vmin = -16000; vmax =  4500; break;
@@ -920,7 +920,7 @@ static float tidesynth_modulate_seconds(float seconds, float timecents)
 	return (timecents < -11950.0f ? 0.0f : tidesynth_timecents2Secsf(timecents > 8000.0f ? 8000.0f : timecents));
 }
 
-// the note's modulators into the voice: its region changed where they change it; the attenuation they ask for, dB
+// the note's modulators into the voice: its region changed where they change it; the note's attenuation, the region's with theirs, dB
 static float tidesynth_voice_modulate(tidesynth* f, struct tidesynth_voice* v, struct tidesynth_region* region, int key, int vel, int modWheel)
 {
 	struct tidesynth_mod *m = f->mods + region->modFirst, *mEnd = m + region->modNum;
@@ -942,13 +942,15 @@ static float tidesynth_voice_modulate(tidesynth* f, struct tidesynth_voice* v, s
 			|| (asFloat == &v->own.modenv.hold && v->own.modenv.keynumToHold) || (asFloat == &v->own.modenv.decay && v->own.modenv.keynumToDecay)) *asFloat += amount; // (still in timecents)
 		else *asFloat = tidesynth_modulate_seconds(*asFloat, amount);
 	}
+	if (!v->regionIsOwn && (region->initialFilterFc < 1500 || region->initialFilterFc > 13500)) { v->own = *region; v->region = &v->own; v->regionIsOwn = 1; }
 	if (v->regionIsOwn)
 	{
 		if (v->own.initialFilterFc < 1500) v->own.initialFilterFc = 1500; else if (v->own.initialFilterFc > 13500) v->own.initialFilterFc = 13500;
 		if (v->own.initialFilterQ < 0) v->own.initialFilterQ = 0; else if (v->own.initialFilterQ > 960) v->own.initialFilterQ = 960;
 		if (v->own.modEnvToFilterFc < -12000) v->own.modEnvToFilterFc = -12000; else if (v->own.modEnvToFilterFc > 12000) v->own.modEnvToFilterFc = 12000;
 	}
-	return attenuation * 0.1f; // (a modulator's centibels are whole ones, not the generator's 0.4)
+	attenuation = region->attenuation + attenuation * 0.1f; // (a modulator's centibels are whole ones, not the generator's 0.4)
+	return (attenuation < 0.0f ? 0.0f : attenuation > 144.0f ? 144.0f : attenuation);
 }
 
 static int tidesynth_load_presets(tidesynth* res, struct tidesynth_hydra *hydra, unsigned int fontSampleCount)
@@ -2045,7 +2047,7 @@ TIDESYNTHDEF int tidesynth_note_on(tidesynth* f, int preset_index, int key, floa
 			}
 		}
 
-		voice->noteGainDB = f->globalGainDB - region->attenuation - tidesynth_voice_modulate(f, voice, region, key, midiVelocity, modWheel);
+		voice->noteGainDB = f->globalGainDB - tidesynth_voice_modulate(f, voice, region, key, midiVelocity, modWheel);
 		region = voice->region; // (as modulated: the font's own, or the voice's)
 		voice->playingPreset = preset_index;
 		voice->playingKey = key;
